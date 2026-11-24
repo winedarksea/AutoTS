@@ -12,6 +12,7 @@ from autots.tools.changepoints import (
     half_yr_spacing,
 )
 from autots.models.basics import BasicLinearModel
+from autots.tools.mlflow import suppress_modelobject_logging
 
 
 class ProfileWarning(UserWarning):
@@ -121,7 +122,9 @@ def summarize_series(df):
     df_sum.loc["deseasonalized_mean"] = df_sum.loc["mean"]
     try:
         mod = BasicLinearModel(changepoint_spacing=None)
-        mod.fit(df_filled)
+        # internal decomposition helper, not a user model: keep it out of MLflow runs
+        with suppress_modelobject_logging():
+            mod.fit(df_filled)
         summary = mod.coefficient_summary(df_filled)
         seasonal_contrib, _, _ = mod.return_components(df_filled)
         seasonal_df = pd.DataFrame(

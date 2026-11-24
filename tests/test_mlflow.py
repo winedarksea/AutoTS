@@ -382,6 +382,18 @@ class TestAutoTSAutologSingleMode(unittest.TestCase):
         mo_runs = [r for r in runs if r.data.tags.get("autots.flavor") == "ModelObject"]
         self.assertEqual(len(mo_runs), 0, "ModelObject runs should be suppressed")
 
+    def test_no_modelobject_runs_from_series_profiling(self):
+        """fit_data alone (frozen-mode refit) profiles series with an internal model."""
+        df = _make_df(39, 2)
+        self._make_model().fit_data(df)
+
+        client = MlflowClient(tracking_uri=mlflow.get_tracking_uri())
+        exp = client.get_experiment_by_name("test_autots_single")
+        runs = client.search_runs([exp.experiment_id])
+
+        mo_runs = [r for r in runs if r.data.tags.get("autots.flavor") == "ModelObject"]
+        self.assertEqual(len(mo_runs), 0, "internal helper models must not be logged")
+
     def test_no_individual_candidate_runs_in_single_mode(self):
         df = _make_df(39, 2)
         model = self._make_model()

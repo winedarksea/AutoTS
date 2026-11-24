@@ -7,6 +7,7 @@ MLflow is not installed.
 
 from __future__ import annotations
 
+import contextlib
 import datetime
 import json
 import math
@@ -61,6 +62,21 @@ def _suppress_modelobject_logging():
 def _unsuppress_modelobject_logging():
     current = _state_get("modelobject_suppress_count", 0)
     _state_set("modelobject_suppress_count", max(current - 1, 0))
+
+
+@contextlib.contextmanager
+def suppress_modelobject_logging():
+    """Skip autologging for ModelObjects fit inside, e.g. library-internal helper models.
+
+    Such helpers would otherwise log as orphan runs when reached outside
+    AutoTS.fit/predict (fit_data alone, in frozen mode). The flag is thread-local,
+    so it does not reach models fit in worker threads.
+    """
+    _suppress_modelobject_logging()
+    try:
+        yield
+    finally:
+        _unsuppress_modelobject_logging()
 
 
 def _safe_float(value):
@@ -1073,6 +1089,7 @@ def load_model(run_id: str, artifact_path: str = None, **autots_overrides) -> An
 
 __all__ = [
     "autolog",
+    "suppress_modelobject_logging",
     "load_model",
     "modelobject_fit_start",
     "modelobject_fit_end",
