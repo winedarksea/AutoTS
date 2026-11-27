@@ -2138,6 +2138,21 @@ class Theta(ModelObject):
                 method=args['method'],
                 period=args['period'],
             )
+            # seasonal_decompose needs two full cycles; fit it as non-seasonal instead of raising.
+            if (
+                esModel.deseasonalize
+                and esModel.period is not None
+                and esModel.period > 1
+                and current_series.shape[0] < 2 * esModel.period
+            ):
+                esModel = ThetaModel(
+                    current_series,
+                    deseasonalize=False,
+                    difference=args['difference'],
+                    use_test=False,
+                    method=args['method'],
+                    period=args['period'],
+                )
             with warnings.catch_warnings():
                 # warnings.simplefilter("ignore", category='ConvergenceWarning')
                 if args['verbose'] < 2:

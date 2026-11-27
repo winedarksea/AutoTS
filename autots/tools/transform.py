@@ -7263,6 +7263,11 @@ class UpscaleDownscaleTransformer(EmptyTransformer):
         # Compute an approximate original time delta (assumes reasonably regular spacing)
         dt_diffs = df.index.to_series().diff().dropna()
         self.orig_delta = dt_diffs.median()  # a pandas.Timedelta
+        # Future dates need the calendar offset: a fixed Timedelta (365 days, 31 days)
+        try:
+            self.orig_freq = infer_frequency(df.index)
+        except Exception:
+            self.orig_freq = None
 
         # When upscaling: we will insert self.factor additional rows per original interval.
         # (factor + 1) points will now represent the same interval.
@@ -7334,8 +7339,8 @@ class UpscaleDownscaleTransformer(EmptyTransformer):
 
         elif self.mode == 'downscale':
             # In downscale mode, we expect the input df to be high-resolution.
-            # Compute a downsampled index: select every (factor+1)-th timestamp from the original.
-            downsampled_index = self.original_index[:: self.block_size]
+            # Every (factor+1)-th timestamp counted back from the last one: the downscaled series must end on the last observation
+            downsampled_index = self.original_index[::-1][:: self.block_size][::-1]
 
             if self.down_method == 'decimate':
                 # Simple decimation: select rows that exactly match the downsampled index.
@@ -7350,7 +7355,7 @@ class UpscaleDownscaleTransformer(EmptyTransformer):
                     df_down = self._safe_fill_na(df_down, method='ffill')
             elif self.down_method == 'mean':
                 # Aggregate blocks of (factor+1) rows using the mean.
-                # (If the number of rows isn’t exactly divisible, the trailing rows are dropped.)
+                # (If the number of rows isn’t exactly divisible, the oldest rows are dropped:
                 arr = df.to_numpy()
                 n_rows = arr.shape[0]
                 block_size = self.block_size
@@ -7359,7 +7364,7 @@ class UpscaleDownscaleTransformer(EmptyTransformer):
                 if n_complete_blocks == 0:
                     raise ValueError("Insufficient data for block aggregation")
 
-                arr = arr[: n_complete_blocks * block_size, :]
+                arr = arr[n_rows - n_complete_blocks * block_size :, :]
                 # Reshape so that each block is along axis 1.
                 arr_reshaped = arr.reshape(n_complete_blocks, block_size, -1)
                 # Compute the mean over each block (axis=1) with error handling.
@@ -7371,7 +7376,7 @@ class UpscaleDownscaleTransformer(EmptyTransformer):
                         arr_down = np.nanmean(arr_reshaped, axis=1)
                 df_down = pd.DataFrame(
                     arr_down,
-                    index=downsampled_index[:n_complete_blocks],
+                    index=downsampled_index[-n_complete_blocks:],
                     columns=df.columns,
                 )
             else:
@@ -7418,9 +7423,15 @@ class UpscaleDownscaleTransformer(EmptyTransformer):
                         # len(df) * block_size periods at original frequency
                         periods = len(df) * self.block_size
                     periods = max(periods, 1)
-                new_index = pd.date_range(
-                    start=new_start, periods=periods, freq=self.orig_delta
-                )
+                calendar_freq = getattr(self, "orig_freq", None)
+                if calendar_freq is not None:
+                    new_index = pd.date_range(
+                        start=self.original_index[-1], periods=periods + 1, freq=calendar_freq
+                    )[1:]
+                else:
+                    new_index = pd.date_range(
+                        start=new_start, periods=periods, freq=self.orig_delta
+                    )
             else:
                 trans_method = "original"
                 new_index = self.original_index
@@ -8332,14 +8343,13 @@ class GeneralTransformer(object):
         """
         # so much faster not to try to fill NaN if there aren't any NaN
         if isinstance(df, pd.DataFrame):
-            # attempting to find a bug, zero size array to min
+            # zero-column frames reach here (e.g. a short frame where every series was
+            # dropped upstream); np.min has no identity for them, and there is nothing to fill
+            values = df.to_numpy()
             try:
-                self.nan_flag = np.isnan(np.min(df.to_numpy()))
-            except Exception as e:
+                self.nan_flag = bool(values.size) and bool(np.isnan(np.min(values)))
+            except (TypeError, ValueError):  # non-numeric dtypes: let FillNA decide
                 self.nan_flag = True
-                print(repr(e))
-                # print(df)
-                # print(df.shape)
         else:
             self.nan_flag = np.isnan(np.min(np.array(df)))
         if self.nan_flag:

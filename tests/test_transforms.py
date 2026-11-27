@@ -728,6 +728,44 @@ class TestTransforms(unittest.TestCase):
         with self.assertRaises(ValueError):
             UpscaleDownscaleTransformer(factor=0)
 
+    def test_upscale_downscale_forecast_index_keeps_calendar_frequency(self):
+        """Yearly/monthly forecasts must stay on period starts; a median Timedelta step
+        (365 days) drifted to Dec 31 after a leap year, and horizontal ensembles then
+        returned extra rows (8 instead of 6) when aligning members on the index."""
+        # periods 11 with factor 3 leaves a partial block: start-anchored blocks used to
+        # end the downscaled series 6 rows early, so the "forecast" dates fell inside
+        # the training range and the training index came back instead (17 rows for H=6).
+        cases = [(f, p, k, m) for f, p in (("YS-JAN", 10), ("YS-JAN", 11), ("MS", 30))
+                 for k in (1, 3) for m in ("mean", "decimate")]
+        for freq, periods, factor, down_method in cases:
+            index = pd.date_range("2193-01-01", periods=periods, freq=freq)
+            df = pd.DataFrame(
+                np.arange(periods * 2, dtype=float).reshape(periods, 2),
+                index=index,
+                columns=["a", "b"],
+            )
+            expected = pd.date_range(index[-1], periods=7, freq=freq)[1:]
+            for mode in ("upscale", "downscale"):
+                case = f"{freq} rows={periods} factor={factor} {down_method} {mode}"
+                transformer = UpscaleDownscaleTransformer(
+                    mode=mode, factor=factor, forecast_length=6, down_method=down_method
+                )
+                transformed = transformer.fit_transform(df)
+                if mode == "upscale":
+                    step = transformed.index[-1] - transformed.index[-2]
+                    future_index = pd.date_range(
+                        transformed.index[-1] + step, periods=6 * (factor + 1), freq=step
+                    )
+                else:
+                    self.assertEqual(transformed.index[-1], index[-1], case)
+                    # auto_model fits downscaled data at the original frequency
+                    future_index = pd.date_range(
+                        transformed.index[-1], periods=7, freq=freq
+                    )[1:]
+                future = pd.DataFrame(1.0, index=future_index, columns=df.columns)
+                result = transformer.inverse_transform(future)
+                self.assertTrue(result.index.equals(expected), f"{case}: {result.index}")
+
     def test_level_shift_magic_basic(self):
         """Test LevelShiftMagic basic functionality."""
         # Create test data with known level shifts

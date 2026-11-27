@@ -5254,7 +5254,13 @@ class BallTreeRegressionMotif(ModelObject):
 
             tree = BallTree(self.Xa, metric=self.distance_metric)
             # Query the KDTree to find k nearest neighbors for each point in Xa
-        A, self.windows = tree.query(self.Xb, k=self.k)
+        # Short histories can leave fewer candidate windows than k: KDTree then pads
+        # with index len(Xa) (out of bounds below) and BallTree raises.
+        neighbor_count = int(min(self.k, self.Xa.shape[0]))
+        A, self.windows = tree.query(self.Xb, k=neighbor_count)
+        # k=1 returns 1-D arrays from KDTree; keep (n_series, k) for the reshapes below
+        A = np.asarray(A).reshape(self.Xb.shape[0], neighbor_count)
+        self.windows = np.asarray(self.windows).reshape(self.Xb.shape[0], neighbor_count)
 
         # extend data to future to assure full length for windows, forward fill
         if self.extend_df:

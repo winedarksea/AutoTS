@@ -10,59 +10,40 @@ def chunk_reshape(
     random_seed=7734,
     dtype=np.float32,
 ):
-    """Shifts from (n_records, n_series) to (windows, window_size).
-    Multivariate.
-    More memory efficient, if not quite as fast as x.reshape(-1, x.shape[-1]) for 3D numpy array.
+    """Shifts from (n_records, n_series) to (windows, window_size), every series included.
+
+    Rows are ordered window start major, series minor. Sampling draws distinct
+    (start, series) pairs and gathers only those windows, so memory is
+    O(sample_size * window_size). The draw depends only on shape and seed, so two calls
+    with the same shape and seed return matching rows (BallTreeRegressionMotif relies on
+    this to pair comparison and result windows). chunk_size is kept for API compatibility.
+
+    The previous chunked version skipped the series after its last full chunk and
+    returned those rows from np.empty, so frames over 100 series trained on uninitialized
+    memory (NaN or garbage, varying run to run).
     """
     if arr.ndim == 1:
-        # arr = arr[:,np.newaxis]
         arr = np.reshape(arr, (arr.shape[0], -1))
-    num_series = arr.shape[1]
-    full_size = int((arr.shape[0] - window_size + 1) * num_series)
+    num_rows, num_series = arr.shape
+    windows_per_series = num_rows - window_size + 1
+    if windows_per_series < 1 or num_series < 1:
+        return np.empty((0, window_size), dtype=dtype)
+    full_size = int(windows_per_series * num_series)
     if sample_fraction is None or sample_fraction == 1:
         sample_size = full_size
     elif 0 < sample_fraction < 1:
         sample_size = int(full_size * sample_fraction)
     else:
         sample_size = int(sample_fraction) if sample_fraction < full_size else full_size
-    if sample_fraction is not None:
-        rng = np.random.default_rng(seed=random_seed)
 
-    # Initialize an empty array if you need to store the entire reshaped data
-    reshaped_x = np.empty((sample_size, window_size), dtype=dtype)
-
-    # Process each chunk
-    num_chunks = int(num_series / chunk_size)
-    if num_chunks < 1:
-        num_chunks = 1
-    excess_series = num_series % num_chunks
-    # samples_per_chunk = int(sample_size / num_chunks)
-    samples_per_series = int(sample_size / num_series)
-    # excess = int(sample_size % samples_per_chunk)
-    excess = int(sample_size % num_series)
-    start_spot = 0
-    start_slice = 0
-    end = chunk_size + excess_series
-    end = end if arr.shape[1] > end else arr.shape[1]
-    end_spot = samples_per_series * end + excess
-    # so we go through each chunk_size of series
-    # the first chunk gets the extra series (modulo remainder) + excess samples if uneven
-    for start in range(0, num_chunks):
-        # print(start_slice, end)
-        # print(start_spot, end_spot)
-        xA = sliding_window_view(arr[:, start_slice:end], window_size, axis=0)
-        if sample_fraction is not None:
-            reshaped_x[start_spot:end_spot, :] = rng.choice(
-                xA.reshape(-1, xA.shape[-1]), size=end_spot - start_spot, axis=0
-            )
-        else:
-            reshaped_x[start_spot:end_spot, :] = xA.reshape(-1, xA.shape[-1])
-        start_spot = int(end_spot)
-        end_spot += samples_per_series * chunk_size
-        start_slice = end
-        end += chunk_size
-
-    return reshaped_x
+    if sample_size >= full_size:
+        windows = sliding_window_view(arr, window_size, axis=0)
+        return windows.reshape(-1, window_size).astype(dtype, copy=False)
+    rng = np.random.default_rng(seed=random_seed)
+    flat_choice = np.sort(rng.choice(full_size, size=sample_size, replace=False))
+    window_starts, series_positions = np.divmod(flat_choice, num_series)
+    row_positions = window_starts[:, None] + np.arange(window_size)[None, :]
+    return arr[row_positions, series_positions[:, None]].astype(dtype, copy=False)
 
 
 def window_maker(

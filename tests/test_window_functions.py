@@ -1,7 +1,7 @@
 import unittest
 import numpy as np
 import pandas as pd
-from autots.tools.window_functions import window_maker, last_window
+from autots.tools.window_functions import chunk_reshape, window_maker, last_window
 
 # -*- coding: utf-8 -*-
 """Test window functions used in WindowRegression
@@ -215,6 +215,44 @@ class TestWindowFunctions(unittest.TestCase):
         else:
             pd.testing.assert_frame_equal(X1, X2)
             pd.testing.assert_frame_equal(Y1, Y2)
+
+    def test_chunk_reshape_covers_every_series_beyond_chunk_size(self):
+        """Over 100 series used to leave rows of np.empty garbage (NaN in WindowRegression y)."""
+        from numpy.lib.stride_tricks import sliding_window_view as numpy_windows
+
+        rows, window_size = 46, 11
+        for num_series, sample_fraction in [(150, None), (365, None), (365, 5000), (365, 0.3)]:
+            arr = np.arange(rows * num_series, dtype=float).reshape(rows, num_series)
+            windows = chunk_reshape(
+                arr, window_size, sample_fraction=sample_fraction, dtype=np.float64
+            )
+            valid_windows = set(map(tuple, numpy_windows(arr, window_size, axis=0).reshape(-1, window_size)))
+            self.assertTrue(np.isfinite(windows).all())
+            self.assertTrue(all(tuple(row) in valid_windows for row in windows))
+            series_seen = np.unique(windows[:, 0].astype(int) % num_series)
+            self.assertEqual(series_seen.size, num_series)
+            np.testing.assert_array_equal(
+                windows,
+                chunk_reshape(arr, window_size, sample_fraction=sample_fraction, dtype=np.float64),
+            )
+        self.assertEqual(chunk_reshape(np.ones((5, 3)), 11).shape, (0, 11))
+
+    def test_window_regression_fits_when_history_is_window_plus_horizon(self):
+        """7 rows and a 6 step horizon still allow one window of 1 (failed on 0 samples)."""
+        from autots.models.sklearn import WindowRegression
+
+        df = pd.DataFrame(
+            np.random.default_rng(0).normal(size=(7, 4)).cumsum(axis=0) + 10,
+            index=pd.date_range("2000-01-01", periods=7, freq="YS"),
+        )
+        model = WindowRegression(
+            window_size=5,
+            forecast_length=6,
+            regression_model={"model": "DecisionTree", "model_params": {"max_depth": 3}},
+        )
+        prediction = model.fit(df).predict(forecast_length=6)
+        self.assertEqual(prediction.forecast.shape, (6, 4))
+        self.assertTrue(np.isfinite(prediction.forecast.to_numpy()).all())
 
     def test_output_types(self):
         """Test that functions return correct data types."""

@@ -2351,11 +2351,10 @@ class WindowRegression(ModelObject):
         self.df_train = df
 
         # a short history can't support a long window: the window maker returns
-        # zero slices and the regressors then fail on empty arrays
-        max_window = (
-            df.shape[0]
-            - (1 if self.output_dim == '1step' else self.forecast_length)
-            - 1
+        # zero slices and the regressors then fail on empty arrays.
+        # One training slice needs window_size + target rows.
+        max_window = df.shape[0] - (
+            1 if self.output_dim == '1step' else self.forecast_length
         )
         if max_window >= 1 and self.window_size > max_window:
             if self.verbose > 0:
