@@ -1,0 +1,109 @@
+# -*- coding: utf-8 -*-
+"""Random seasonal lags follow the data frequency's own cycles during a search."""
+import random
+import unittest
+
+import numpy as np
+import pandas as pd
+
+from autots import AutoTS
+from autots.evaluator.auto_model import RandomTemplate
+from autots.tools import seasonal
+from autots.tools.seasonal import (
+    frequency_seasonality,
+    seasonal_int,
+    seasonal_periods_for_frequency,
+)
+
+
+class TestSeasonalPeriodsForFrequency(unittest.TestCase):
+    def test_fixed_step_frequencies(self):
+        self.assertEqual(seasonal_periods_for_frequency("10s"), [6, 360])
+        self.assertEqual(seasonal_periods_for_frequency("5min"), [12, 288, 2016])
+        self.assertEqual(seasonal_periods_for_frequency("15min"), [4, 96, 672])
+        self.assertEqual(seasonal_periods_for_frequency("h"), [24, 168])
+        self.assertEqual(seasonal_periods_for_frequency("D"), [7, 364])
+
+    def test_calendar_frequencies(self):
+        self.assertEqual(seasonal_periods_for_frequency("W"), [52])
+        self.assertEqual(seasonal_periods_for_frequency("MS"), [12])
+        self.assertEqual(seasonal_periods_for_frequency("QS"), [4])
+        self.assertEqual(seasonal_periods_for_frequency("B"), [5, 260])
+        self.assertEqual(seasonal_periods_for_frequency("YS"), [])
+
+    def test_unknown_frequency_and_history_limit(self):
+        self.assertEqual(seasonal_periods_for_frequency("infer"), [])
+        self.assertEqual(seasonal_periods_for_frequency(None), [])
+        self.assertEqual(seasonal_periods_for_frequency("5min", max_period=1000), [12, 288])
+        self.assertEqual(seasonal_periods_for_frequency("D", max_period=100), [7])
+
+
+class TestFrequencySeasonalityContext(unittest.TestCase):
+    def test_draws_include_the_frequency_cycle_only_inside_the_context(self):
+        random.seed(0)
+        outside = {seasonal_int() for _ in range(3000)}
+        self.assertNotIn(360, outside)
+        with frequency_seasonality("10s"):
+            inside = [seasonal_int() for _ in range(3000)]
+        share = inside.count(360) / len(inside)
+        self.assertGreater(share, 0.08)
+        self.assertLess(share, 0.25)
+        self.assertNotIn(360, {seasonal_int() for _ in range(3000)})
+
+    def test_size_limits_still_hold(self):
+        random.seed(0)
+        with frequency_seasonality("5min"):
+            self.assertLessEqual(max(seasonal_int(very_small=True) for _ in range(1000)), 30)
+            self.assertLessEqual(max(seasonal_int(small=True) for _ in range(1000)), 364)
+
+    def test_state_is_restored_after_an_error(self):
+        with self.assertRaises(RuntimeError):
+            with frequency_seasonality("h"):
+                raise RuntimeError("search failed")
+        self.assertEqual(seasonal._frequency_seasonal_periods, [])
+
+    def test_seeded_draws_unchanged_without_a_known_frequency(self):
+        random.seed(5)
+        plain = [seasonal_int() for _ in range(50)]
+        random.seed(5)
+        with frequency_seasonality("infer"):
+            unknown = [seasonal_int() for _ in range(50)]
+        self.assertEqual(plain, unknown)
+
+
+class TestSearchTemplatesUseFrequency(unittest.TestCase):
+    def test_random_template_draws_the_ten_second_hourly_lag(self):
+        random.seed(0)
+        np.random.seed(0)
+        with frequency_seasonality("10s"):
+            template = RandomTemplate(200, model_list=["SeasonalNaive"])
+        self.assertTrue(template["ModelParameters"].str.contains('"lag_1": 360').any())
+
+    def test_search_runs_with_frequency_cycles(self):
+        index = pd.date_range("2024-01-01", periods=900, freq="10s")
+        cycle = np.sin(np.arange(900) * 2 * np.pi / 360)
+        rng = np.random.default_rng(0)
+        df = pd.DataFrame(
+            {"a": 10 + cycle + rng.normal(0, 0.1, 900), "b": 5 - cycle + rng.normal(0, 0.1, 900)},
+            index=index,
+        )
+        model = AutoTS(
+            forecast_length=30,
+            frequency="10s",
+            # naive families only: some date-feature methods are slow on 10-second indexes
+            model_list=["SeasonalNaive", "LastValueNaive", "AverageValueNaive"],
+            transformer_list="superfast",
+            max_generations=2,
+            num_validations=0,
+            verbose=0,
+        )
+        model = model.fit(df)
+        self.assertEqual(model.predict().forecast.shape, (30, 2))
+        tried = model.results()
+        seasonal_naive_params = tried.loc[tried["Model"] == "SeasonalNaive", "ModelParameters"]
+        self.assertTrue(seasonal_naive_params.str.contains('"lag_1": 360').any())
+        self.assertEqual(seasonal._frequency_seasonal_periods, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

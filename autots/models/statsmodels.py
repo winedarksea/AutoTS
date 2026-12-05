@@ -2037,6 +2037,26 @@ class VAR(ModelObject):
         return parameter_dict
 
 
+def theta_residual_variance(y, alpha):
+    """Residual variance of the ARIMA(0,1,1)-with-drift the Theta method is equivalent
+    to (MA coefficient alpha - 1), by conditional sum of squares on the differenced series.
+
+    Replaces statsmodels' lazy SARIMAX MLE fit for the same quantity.
+    """
+    from scipy.signal import lfilter
+
+    differenced = np.diff(np.asarray(y, dtype=float))
+    differenced = differenced[np.isfinite(differenced)]
+    if differenced.size < 2:
+        return np.nan
+    moving_average_coefficient = float(alpha) - 1.0
+    # e_t = (dy_t - c) - ma * e_{t-1}
+    residuals = lfilter(
+        [1.0], [1.0, moving_average_coefficient], differenced - differenced.mean()
+    )
+    return float(np.mean(residuals**2))
+
+
 class Theta(ModelObject):
     """Theta Model from Statsmodels
 
@@ -2159,6 +2179,15 @@ class Theta(ModelObject):
                     warnings.simplefilter("ignore")
                 # fit model
                 modelResult = esModel.fit(use_mle=args['use_mle'])
+                # statsmodels otherwise fits a SARIMAX by MLE just for sigma2; its
+                # Hessian can come out inf and numpy's SVD then never returns (no
+                # signal can interrupt it), and the MLE per series is the slow part.
+                if getattr(modelResult, "_sigma2", 0) is None:
+                    deseasonalized = getattr(esModel, "_y", None)
+                    if deseasonalized is not None:
+                        modelResult._sigma2 = theta_residual_variance(
+                            deseasonalized, modelResult.params.iloc[1]
+                        )
                 # generate forecasts
                 esPred = modelResult.forecast(
                     steps=args['forecast_length'], theta=args['theta']

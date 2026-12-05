@@ -7,6 +7,7 @@ import warnings
 import random
 import datetime
 from collections import OrderedDict
+from statistics import NormalDist
 import numpy as np
 import pandas as pd
 from autots.models.base import (
@@ -430,6 +431,9 @@ class SeasonalNaive(ModelObject):
         method (str): Either 'LastValue' (use last value of lag n) or 'Mean' (avg of all lag n)
         lag_1 (int): The lag of the seasonality, should int > 1.
         lag_2 (int): Optional second lag of seasonality which is averaged with first lag to produce forecast.
+        interval_method (str): 'inferred_normal' (level-based, the long-standing default) or
+            'seasonal_residual', the spread of this model's own lag_1 errors, widening by
+            one error variance per season ahead. Much tighter on strongly seasonal data.
 
     """
 
@@ -444,6 +448,7 @@ class SeasonalNaive(ModelObject):
         lag_1: int = 7,
         lag_2: int = None,
         method: str = 'lastvalue',
+        interval_method: str = 'inferred_normal',
         **kwargs,
     ):
         ModelObject.__init__(
@@ -462,6 +467,7 @@ class SeasonalNaive(ModelObject):
             if str(self.lag_2) == str(self.lag_1):
                 self.lag_2 = 1
         self.method = str(method).lower()
+        self.interval_method = str(interval_method).lower()
 
     def fit(self, df, future_regressor=None):
         """Train algorithm given data supplied.
@@ -473,6 +479,16 @@ class SeasonalNaive(ModelObject):
         self.df_train = df
 
         df_length = self.train_shape[0]
+        if self.interval_method == 'seasonal_residual':
+            # root mean square of y[t] - y[t - lag_1]: the errors this forecast makes
+            values = df.to_numpy(dtype=float)
+            lag = max(min(self.lag_1, df_length - 1), 1)
+            seasonal_errors = values[lag:] - values[:-lag]
+            observed = np.isfinite(seasonal_errors)
+            self.seasonal_error_std = np.sqrt(
+                (np.where(observed, seasonal_errors, 0.0) ** 2).sum(axis=0)
+                / np.maximum(observed.sum(axis=0), 1)
+            )
         self.tile_values_lag_2 = None
         if self.method in ['mean', 'median']:
             tile_index = np.tile(
@@ -551,12 +567,23 @@ class SeasonalNaive(ModelObject):
         if just_point_forecast:
             return df
         else:
-            upper_forecast, lower_forecast = Point_to_Probability(
-                self.df_train,
-                df,
-                method='inferred_normal',
-                prediction_interval=self.prediction_interval,
-            )
+            if self.interval_method == 'seasonal_residual':
+                seasons_ahead = np.arange(forecast_length) // tile_len + 1
+                z_score = NormalDist().inv_cdf(0.5 + self.prediction_interval / 2)
+                margin = (
+                    z_score
+                    * np.sqrt(seasons_ahead)[:, None]
+                    * self.seasonal_error_std[None, :]
+                )
+                upper_forecast = df + margin
+                lower_forecast = df - margin
+            else:
+                upper_forecast, lower_forecast = Point_to_Probability(
+                    self.df_train,
+                    df,
+                    method='inferred_normal',
+                    prediction_interval=self.prediction_interval,
+                )
 
             predict_runtime = datetime.datetime.now() - predictStartTime
             prediction = PredictionObject(
@@ -589,7 +616,11 @@ class SeasonalNaive(ModelObject):
 
     def get_params(self):
         """Return dict of current parameters."""
-        return {'method': self.method, 'lag_1': self.lag_1, 'lag_2': self.lag_2}
+        parameters = {'method': self.method, 'lag_1': self.lag_1, 'lag_2': self.lag_2}
+        # only when set, so existing templates and model IDs are unchanged
+        if self.interval_method != 'inferred_normal':
+            parameters['interval_method'] = self.interval_method
+        return parameters
 
 
 class MotifSimulation(ModelObject):

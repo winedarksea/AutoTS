@@ -6,6 +6,7 @@ seasonal
 """
 
 import random
+from contextlib import contextmanager
 import numpy as np
 import pandas as pd
 from autots.tools.lunar import moon_phase
@@ -19,14 +20,103 @@ from autots.tools.changepoints import (
 )
 
 
+# Lengths in seconds of the cycles a fixed-step series can repeat over
+NATURAL_CYCLE_SECONDS = (60, 3600, 86400, 604800, 86400 * 364)
+# Share of seasonal_int() draws taken from the data frequency's own cycles, when known.
+FREQUENCY_SEASONAL_PROBABILITY = 0.3
+# Longest frequency cycle offered: an hour of seconds.
+MAX_FREQUENCY_SEASONAL_PERIOD = 3600
+# Cycles of the data frequency, in rows, while frequency_seasonality() is active.
+_frequency_seasonal_periods = []
+
+
+def seasonal_periods_for_frequency(frequency, max_period: int = None):
+    """Row counts of the natural cycles of a pandas frequency.
+
+    '10s' -> [6, 360]; 'h' -> [24, 168]; 'D' -> [7, 364]; 'W' -> [52]; 'MS' -> [12].
+    The fixed table in seasonal_int() has no entry for many steps (360 rows is the
+    hourly cycle of 10-second data), so searches on such data never tried their season.
+
+    Args:
+        frequency (str): pandas offset alias; anything unparseable ('infer') gives [].
+        max_period (int): drop cycles longer than this many rows, default MAX_FREQUENCY_SEASONAL_PERIOD
+    """
+    try:
+        offset = pd.tseries.frequencies.to_offset(frequency)
+    except Exception:
+        return []
+    if offset is None:
+        return []
+    offset_class = type(offset).__name__
+    multiple = max(int(getattr(offset, "n", 1) or 1), 1)
+    try:
+        step_seconds = offset.nanos / 1e9
+    except Exception:
+        # calendar offsets have no fixed length; newer pandas includes Day here
+        step_seconds = 86400.0 * multiple if offset_class == "Day" else None
+    if step_seconds:
+        cycles = [cycle / step_seconds for cycle in NATURAL_CYCLE_SECONDS]
+    elif "BusinessDay" in offset_class:
+        cycles = [5 / multiple, 260 / multiple]
+    elif offset_class == "Week":
+        cycles = [52 / multiple]
+    elif "SemiMonth" in offset_class:
+        cycles = [24 / multiple]
+    elif "Month" in offset_class:
+        cycles = [12 / multiple]
+    elif "Quarter" in offset_class:
+        cycles = [4 / multiple]
+    else:
+        cycles = []
+    limit = MAX_FREQUENCY_SEASONAL_PERIOD if max_period is None else max_period
+    return sorted(
+        {
+            int(round(cycle))
+            for cycle in cycles
+            if abs(cycle - round(cycle)) < 1e-9 and 2 <= cycle <= limit
+        }
+    )
+
+
+@contextmanager
+def frequency_seasonality(frequency, max_period: int = None):
+    """While active, seasonal_int() also draws the natural cycles of `frequency`.
+
+    Module state rather than an argument: get_new_params() of every model and
+    transformer calls seasonal_int() without knowing the data. Parameter generation
+    runs in the calling process, one search at a time, so this is not thread-aware.
+
+    Args:
+        frequency (str): pandas offset alias of the data being searched
+        max_period (int): longest cycle in rows to offer, e.g. half the history length
+    """
+    global _frequency_seasonal_periods
+    previous = _frequency_seasonal_periods
+    _frequency_seasonal_periods = seasonal_periods_for_frequency(frequency, max_period)
+    try:
+        yield _frequency_seasonal_periods
+    finally:
+        _frequency_seasonal_periods = previous
+
+
 def seasonal_int(include_one: bool = False, small=False, very_small=False):
     """Generate a random integer of typical seasonalities.
+
+    Inside frequency_seasonality() a share of draws are the data frequency's cycles.
 
     Args:
         include_one (bool): whether to include 1 in output options
         small (bool): if True, keep below 364
         very_small (bool): if True keep below 30
     """
+    frequency_periods = _frequency_seasonal_periods
+    if very_small:
+        frequency_periods = [period for period in frequency_periods if period <= 30]
+    elif small:
+        frequency_periods = [period for period in frequency_periods if period <= 364]
+    # no random draw is spent when no frequency is set, so seeded results are unchanged
+    if frequency_periods and random.random() < FREQUENCY_SEASONAL_PROBABILITY:
+        return int(random.choice(frequency_periods))
     prob_dict = {
         -1: 0.1,  # random int
         1: 0.05,  # previous day

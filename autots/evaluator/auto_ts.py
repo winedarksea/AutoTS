@@ -11,6 +11,7 @@ import traceback as tb
 import numpy as np
 import pandas as pd
 
+from autots.tools.seasonal import frequency_seasonality
 from autots.tools.shaping import (
     long_to_wide,
     df_cleanup,
@@ -381,12 +382,8 @@ class AutoTS(object):
         else:
             initial_template = str(initial_template).lower()
             if initial_template == 'random':
-                self.initial_template = RandomTemplate(
-                    len(self.model_list) * 12,
-                    model_list=self.model_list,
-                    transformer_list=self.transformer_list,
-                    transformer_max_depth=self.transformer_max_depth,
-                    models_mode=self.models_mode,
+                self.initial_template = self._random_initial_template(
+                    len(self.model_list) * 12
                 )
             elif initial_template == 'general':
                 from autots.templates.general import general_template
@@ -395,12 +392,8 @@ class AutoTS(object):
             elif initial_template == 'general+random':
                 from autots.templates.general import general_template
 
-                random_template = RandomTemplate(
-                    len(self.model_list) * 5,
-                    model_list=self.model_list,
-                    transformer_list=self.transformer_list,
-                    transformer_max_depth=self.transformer_max_depth,
-                    models_mode=self.models_mode,
+                random_template = self._random_initial_template(
+                    len(self.model_list) * 5
                 )
                 self.initial_template = (
                     pd.concat([general_template, random_template], axis=0)
@@ -409,13 +402,7 @@ class AutoTS(object):
                 )
             else:
                 print("Input initial_template unrecognized. Using Random.")
-                self.initial_template = RandomTemplate(
-                    50,
-                    model_list=self.model_list,
-                    transformer_list=self.transformer_list,
-                    transformer_max_depth=self.transformer_max_depth,
-                    models_mode=self.models_mode,
-                )
+                self.initial_template = self._random_initial_template(50)
 
         # remove models not in given model list
         self.initial_template = self.initial_template[
@@ -1034,6 +1021,18 @@ class AutoTS(object):
         except Exception:
             return "Validation results unavailable"
 
+    def _random_initial_template(self, n):
+        """Random template of n models; seasonal lags also draw the cycles of a
+        frequency given at init ('infer' is not yet known here, so adds none)."""
+        with frequency_seasonality(self.frequency):
+            return RandomTemplate(
+                n,
+                model_list=self.model_list,
+                transformer_list=self.transformer_list,
+                transformer_max_depth=self.transformer_max_depth,
+                models_mode=self.models_mode,
+            )
+
     def __repr__(self):
         """Print."""
         if self.best_model.empty:
@@ -1458,21 +1457,25 @@ class AutoTS(object):
                 self.score_per_series = generate_score_per_series(
                     self.initial_results, self.metric_weighting, 1
                 )
-            new_template = NewGeneticTemplate(
-                self.initial_results.model_results,
-                submitted_parameters=submitted_parameters,
-                sort_column="Score",
-                sort_ascending=True,
-                max_results=top_n,
-                max_per_model_class=max_per_model_class_g,
-                top_n=top_n,
-                template_cols=template_cols,
-                transformer_list=self.transformer_list,
-                transformer_max_depth=self.transformer_max_depth,
-                models_mode=self.models_mode,
-                score_per_series=self.score_per_series,
-                model_list=self.model_list,
-            )
+            # new seasonal lags follow the data's own cycles, with two full cycles of history
+            with frequency_seasonality(
+                self.used_frequency, max_period=df_train.shape[0] // 2
+            ):
+                new_template = NewGeneticTemplate(
+                    self.initial_results.model_results,
+                    submitted_parameters=submitted_parameters,
+                    sort_column="Score",
+                    sort_ascending=True,
+                    max_results=top_n,
+                    max_per_model_class=max_per_model_class_g,
+                    top_n=top_n,
+                    template_cols=template_cols,
+                    transformer_list=self.transformer_list,
+                    transformer_max_depth=self.transformer_max_depth,
+                    models_mode=self.models_mode,
+                    score_per_series=self.score_per_series,
+                    model_list=self.model_list,
+                )
             submitted_parameters = pd.concat(
                 [submitted_parameters, new_template],
                 axis=0,
