@@ -1,7 +1,9 @@
 # -*- coding: utf-8 -*-
 """Random seasonal lags follow the data frequency's own cycles during a search."""
 import random
+import threading
 import unittest
+from unittest import mock
 
 import numpy as np
 import pandas as pd
@@ -60,7 +62,34 @@ class TestFrequencySeasonalityContext(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             with frequency_seasonality("h"):
                 raise RuntimeError("search failed")
-        self.assertEqual(seasonal._frequency_seasonal_periods, [])
+        self.assertEqual(seasonal._frequency_seasonal_periods.get(), ())
+
+    def test_overlapping_threads_keep_their_own_cycles(self):
+        # interleave two contexts: each thread must read only its own set, and nothing leaks out
+        first_entered, second_entered, first_exited = (threading.Event() for _ in range(3))
+        observed = {}
+
+        def first_search():
+            with frequency_seasonality("10s"):
+                first_entered.set()
+                second_entered.wait(5)
+                observed["first"] = seasonal._frequency_seasonal_periods.get()
+            first_exited.set()
+
+        def second_search():
+            first_entered.wait(5)
+            with frequency_seasonality("h"):
+                second_entered.set()
+                first_exited.wait(5)
+                observed["second"] = seasonal._frequency_seasonal_periods.get()
+
+        threads = [threading.Thread(target=first_search), threading.Thread(target=second_search)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(10)
+        self.assertEqual(observed, {"first": (6, 360), "second": (24, 168)})
+        self.assertEqual(seasonal._frequency_seasonal_periods.get(), ())
 
     def test_seeded_draws_unchanged_without_a_known_frequency(self):
         random.seed(5)
@@ -71,6 +100,9 @@ class TestFrequencySeasonalityContext(unittest.TestCase):
         self.assertEqual(plain, unknown)
 
 
+GENETIC_GENERATIONS = 3
+
+
 class TestSearchTemplatesUseFrequency(unittest.TestCase):
     def test_random_template_draws_the_ten_second_hourly_lag(self):
         random.seed(0)
@@ -79,7 +111,11 @@ class TestSearchTemplatesUseFrequency(unittest.TestCase):
             template = RandomTemplate(200, model_list=["SeasonalNaive"])
         self.assertTrue(template["ModelParameters"].str.contains('"lag_1": 360').any())
 
-    def test_search_runs_with_frequency_cycles(self):
+    def test_genetic_generations_draw_the_inferred_frequency_cycle(self):
+        # frequency="infer" leaves the starting template with only the fixed lag table
+        # (random ints stop at 100), so a 360 lag can only come from a genetic generation
+        # that saw the inferred 10-second frequency. Every draw is forced onto the frequency
+        # cycles because only a few SeasonalNaive lags are redrawn per generation.
         index = pd.date_range("2024-01-01", periods=900, freq="10s")
         cycle = np.sin(np.arange(900) * 2 * np.pi / 360)
         rng = np.random.default_rng(0)
@@ -89,20 +125,24 @@ class TestSearchTemplatesUseFrequency(unittest.TestCase):
         )
         model = AutoTS(
             forecast_length=30,
-            frequency="10s",
+            frequency="infer",
             # naive families only: some date-feature methods are slow on 10-second indexes
             model_list=["SeasonalNaive", "LastValueNaive", "AverageValueNaive"],
             transformer_list="superfast",
-            max_generations=2,
+            max_generations=GENETIC_GENERATIONS,
             num_validations=0,
+            random_seed=7,
             verbose=0,
         )
-        model = model.fit(df)
+        with mock.patch.object(seasonal, "FREQUENCY_SEASONAL_PROBABILITY", 1.0):
+            model = model.fit(df)
         self.assertEqual(model.predict().forecast.shape, (30, 2))
         tried = model.results()
-        seasonal_naive_params = tried.loc[tried["Model"] == "SeasonalNaive", "ModelParameters"]
-        self.assertTrue(seasonal_naive_params.str.contains('"lag_1": 360').any())
-        self.assertEqual(seasonal._frequency_seasonal_periods, [])
+        seasonal_naive = tried["Model"] == "SeasonalNaive"
+        has_cycle_lag = tried["ModelParameters"].str.contains('"lag_1": 360')
+        self.assertFalse((seasonal_naive & has_cycle_lag & (tried["Generation"] == 0)).any())
+        self.assertTrue((seasonal_naive & has_cycle_lag & (tried["Generation"] > 0)).any())
+        self.assertEqual(seasonal._frequency_seasonal_periods.get(), ())
 
 
 if __name__ == "__main__":

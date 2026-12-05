@@ -7,6 +7,7 @@ seasonal
 
 import random
 from contextlib import contextmanager
+from contextvars import ContextVar
 import numpy as np
 import pandas as pd
 from autots.tools.lunar import moon_phase
@@ -27,7 +28,8 @@ FREQUENCY_SEASONAL_PROBABILITY = 0.3
 # Longest frequency cycle offered: an hour of seconds.
 MAX_FREQUENCY_SEASONAL_PERIOD = 3600
 # Cycles of the data frequency, in rows, while frequency_seasonality() is active.
-_frequency_seasonal_periods = []
+# A ContextVar so overlapping searches (threads, asyncio tasks) each see their own set.
+_frequency_seasonal_periods = ContextVar("frequency_seasonal_periods", default=())
 
 
 def seasonal_periods_for_frequency(frequency, max_period: int = None):
@@ -82,21 +84,20 @@ def seasonal_periods_for_frequency(frequency, max_period: int = None):
 def frequency_seasonality(frequency, max_period: int = None):
     """While active, seasonal_int() also draws the natural cycles of `frequency`.
 
-    Module state rather than an argument: get_new_params() of every model and
-    transformer calls seasonal_int() without knowing the data. Parameter generation
-    runs in the calling process, one search at a time, so this is not thread-aware.
+    Ambient state rather than an argument: get_new_params() of every model and
+    transformer calls seasonal_int() without knowing the data. Held in a ContextVar,
+    so concurrent searches are isolated; new threads start with no frequency set.
 
     Args:
         frequency (str): pandas offset alias of the data being searched
         max_period (int): longest cycle in rows to offer, e.g. half the history length
     """
-    global _frequency_seasonal_periods
-    previous = _frequency_seasonal_periods
-    _frequency_seasonal_periods = seasonal_periods_for_frequency(frequency, max_period)
+    periods = tuple(seasonal_periods_for_frequency(frequency, max_period))
+    token = _frequency_seasonal_periods.set(periods)
     try:
-        yield _frequency_seasonal_periods
+        yield list(periods)
     finally:
-        _frequency_seasonal_periods = previous
+        _frequency_seasonal_periods.reset(token)
 
 
 def seasonal_int(include_one: bool = False, small=False, very_small=False):
@@ -109,7 +110,7 @@ def seasonal_int(include_one: bool = False, small=False, very_small=False):
         small (bool): if True, keep below 364
         very_small (bool): if True keep below 30
     """
-    frequency_periods = _frequency_seasonal_periods
+    frequency_periods = _frequency_seasonal_periods.get()
     if very_small:
         frequency_periods = [period for period in frequency_periods if period <= 30]
     elif small:
