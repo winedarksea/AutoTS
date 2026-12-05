@@ -628,7 +628,7 @@ class TestMCPPyodideAPI(unittest.IsolatedAsyncioTestCase):
     def test_safe_model_sets_exclude_native(self):
         native = {
             "GluonTS", "NeuralForecast", "MambaSSM", "pMLP", "TiDE",
-            "PytorchForecasting", "Prophet", "ARCH",
+            "PytorchForecasting", "Prophet", "ARCH", "Chronos", "Timestral",
             "MultivariateRegression", "WindowRegression", "DatepartRegression",
             "PreprocessingRegression",
         }

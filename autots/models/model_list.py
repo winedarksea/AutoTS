@@ -52,6 +52,8 @@ all_models = [
     "MambaSSM",
     "pMLP",
     "TVAModel",
+    "Chronos",
+    "Timestral",
 ]
 # used for graphing, not for model selection
 model_classes = {
@@ -107,6 +109,8 @@ model_classes = {
     "MambaSSM": "DL",
     "pMLP": "DL",
     "TVAModel": "DL",
+    "Chronos": "DL",
+    "Timestral": "DL",
 }
 all_pragmatic = list(
     (
@@ -120,6 +124,9 @@ all_pragmatic = list(
                 "DynamicFactorMQ",
                 "TiDE",
                 "PytorchForecasting",
+                # pretrained weights download on first use
+                "Chronos",
+                "Timestral",
             ]
         )
     )
@@ -258,6 +265,8 @@ gpu = [
     "MambaSSM",
     "pMLP",
     "TVAModel",
+    "Chronos",
+    "Timestral",
 ]
 # models with model-based upper/lower forecasts
 probabilistic = [
@@ -290,6 +299,8 @@ probabilistic = [
     # "PreprocessingExperts",
     # "MambaSSM",  # insanely slow
     "pMLP",
+    "Chronos",
+    "Timestral",
 ]
 # models that use the shared information of multiple series to improve accuracy
 multivariate = [
@@ -390,6 +401,8 @@ no_shared = [
     'SeasonalityMotif',
     'FFT',
     "BasicLinearModel",
+    "Chronos",  # independent unless joint_series=True
+    "Timestral",
 ]
 # allow the use of a regressor, need to accept "User" (fail if not given), have 'regressor' param method
 regressor = [
@@ -416,7 +429,11 @@ regressor = [
     "BallTreeRegressionMotif",
     "MambaSSM",
     "pMLP",
+    "Chronos",
+    "Timestral",
 ]
+# pretrained zero-shot models (optional installs, not in default lists)
+foundation = ["Chronos", "Timestral"]
 motifs = [
     'UnivariateMotif',
     "MultivariateMotif",
@@ -493,6 +510,7 @@ model_lists = {
     "regressions": regressions,
     "all_pragmatic": all_pragmatic,
     "update_fit": update_fit,
+    "foundation": foundation,
 }
 
 

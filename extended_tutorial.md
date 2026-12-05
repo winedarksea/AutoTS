@@ -963,6 +963,8 @@ Currently `MultivariateRegression` has the (slower) option to utilize a stock Gr
 |  MambaSSM               | pytorch      |                         |    True       |                 | yes   |              | True         | True          |
 |  pMLP                   | pytorch      |                         |    True       |                 | yes   |              | True         | True          |
 |  TVAModel               | pytorch      |                         |    True       |                 | yes   | True         |              |               |
+|  Chronos                | chronos-forecasting, pytorch |         |    True       |                 | yes   | optional     |              | True          |
+|  Timestral              | timestral, pytorch |                   |    True       |                 | yes   | optional     |              | True          |
 |  MotifSimulation        | sklearn.metrics.pairwise |             |    True       |     joblib      |       | True         | True         | True          |
 
 *nyi = not yet implemented*

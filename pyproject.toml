@@ -59,6 +59,11 @@ mcp = [
 	'seaborn',
 	"mcp>=1.0.0",
 ]
+# pretrained Chronos; Timestral installs from git (not on PyPI), see extended_tutorial
+foundation = [
+	'torch; python_version >= "3.10"',
+	'chronos-forecasting>=3.0,<4; python_version >= "3.10"',
+]
 
 [project.scripts]
 autots-mcp = "autots.mcp.server:serve"

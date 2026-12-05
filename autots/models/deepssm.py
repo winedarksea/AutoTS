@@ -20,6 +20,7 @@ from autots.tools.changepoints import (
 )
 from autots.tools.window_functions import window_maker, last_window, sliding_window_view
 from autots.tools.shaping import infer_frequency
+from autots.tools.torch_device import select_torch_device as _select_torch_device
 
 # this is done to allow users to use the rest of AutoTS without these libraries installed
 try:
@@ -41,21 +42,6 @@ except Exception:
     from autots.tools.mocks import Module, Dataset, DataLoader, TensorDataset
 
     HAS_TORCH = False
-
-
-def _select_torch_device():
-    """Device selection: CUDA > MPS > CPU. Safe to call without torch installed."""
-    if not HAS_TORCH:
-        return "cpu"
-    if torch.cuda.is_available():
-        return "cuda"
-    # only check MPS on macOS to avoid false positives on Linux
-    if hasattr(torch.backends, 'mps') and torch.backends.mps.is_available():
-        import platform
-
-        if platform.system() == "Darwin":
-            return "mps"
-    return "cpu"
 
 
 # TODO: consider instead of passing changepoint features, pass the fit changepoint (from TimeSeriesFeatureDetector)

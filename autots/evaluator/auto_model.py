@@ -644,6 +644,23 @@ def ModelMonster(
             n_jobs=n_jobs,
             **parameters,
         )
+    elif model in ["Chronos", "Timestral"]:
+        # pretrained foundation models; backends import lazily at first predict
+        if model == "Chronos":
+            from autots.models.chronos import Chronos as FoundationModelClass
+        else:
+            from autots.models.timestral import Timestral as FoundationModelClass
+
+        return FoundationModelClass(
+            frequency=frequency,
+            forecast_length=forecast_length,
+            prediction_interval=prediction_interval,
+            holiday_country=holiday_country,
+            random_seed=random_seed,
+            verbose=verbose,
+            n_jobs=n_jobs,
+            **parameters,
+        )
     elif model == 'DMD':
         return DMD(
             frequency=frequency,
