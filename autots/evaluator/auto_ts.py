@@ -1062,9 +1062,27 @@ class AutoTS(object):
         # convert data to wide format
         if date_col is None and value_col is None:
             df_wide = pd.DataFrame(df).copy()
-            assert (
-                type(df_wide.index) is pd.DatetimeIndex
-            ), "df index is not pd.DatetimeIndex"
+            date_index = df_wide.index
+            if not isinstance(date_index, pd.DatetimeIndex):
+                if isinstance(date_index, pd.PeriodIndex):
+                    date_index = date_index.to_timestamp()
+                elif pd.api.types.infer_dtype(date_index.to_numpy()) in {
+                    "date",
+                    "datetime",
+                    "datetime64",
+                    "string",
+                }:
+                    date_index = pd.to_datetime(date_index, errors="coerce")
+                else:
+                    # Pandas can interpret numeric row labels as Unix timestamps.
+                    raise ValueError(
+                        "Wide data must be indexed by dates, periods, or date strings."
+                    )
+                if not isinstance(date_index, pd.DatetimeIndex) or date_index.hasnans:
+                    raise ValueError(
+                        "Wide data index must contain valid dates in one timezone."
+                    )
+                df_wide.index = date_index
             df_wide = df_wide.sort_index(ascending=True)
         else:
             df_wide = long_to_wide(
@@ -1262,7 +1280,9 @@ class AutoTS(object):
         """Train algorithm given data supplied.
 
         Args:
-            df (pandas.DataFrame): Datetime Indexed dataframe of series, or dataframe of three columns as below.
+            df (pandas.DataFrame): Wide-form series indexed by dates or parseable date strings.
+                A PeriodIndex uses the start of each period. For long-form data, supply the
+                column names below.
             date_col (str): name of datetime column if long style data
             value_col (str): name of column containing the data of series if using long style data. NOT for pointing out the most important column if several, that's `weights`
             id_col (str): name of column identifying different series if long style data.
