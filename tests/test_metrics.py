@@ -5,6 +5,7 @@ import numpy as np
 import pandas as pd
 from autots.models.base import PredictionObject
 from autots.evaluator.feature_detector.loss.metrics import LossMetricsMixin
+from autots.evaluator.metrics import containment
 
 
 class TestMetrics(unittest.TestCase):
@@ -341,3 +342,21 @@ class TestConstraint(unittest.TestCase):
         self.assertTrue(
             (predictions.upper_forecast.round(2).max() == np.array([13.00, 8.87])).all()
         )
+
+
+class TestContainment(unittest.TestCase):
+    def test_containment_ignores_nan_actuals(self):
+        """NaN actuals are missing data, not interval misses."""
+        actual = np.array([[1.0, np.nan], [2.0, np.nan], [np.nan, np.nan], [4.0, np.nan]])
+        lower = np.zeros((4, 2))
+        upper = np.full((4, 2), 10.0)
+        result = containment(lower, upper, actual)
+        # every observed actual is inside the interval
+        self.assertEqual(result[0], 1.0)
+        # no observed actuals at all -> NaN, not 0
+        self.assertTrue(np.isnan(result[1]))
+
+    def test_containment_without_nan_unchanged(self):
+        actual = np.array([[1.0], [20.0], [3.0], [4.0]])
+        result = containment(np.zeros((4, 1)), np.full((4, 1), 10.0), actual)
+        self.assertEqual(result[0], 0.75)

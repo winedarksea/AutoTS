@@ -195,12 +195,15 @@ def containment(lower_forecast, upper_forecast, actual):
         actual (numpy.array): known true values
         forecast (numpy.array): predicted values
     """
-    return (
-        np.count_nonzero(
+    # NaN actuals are missing observations, not containment failures, so
+    # they are excluded from the denominator (as in the other metrics here,
+    # which are NaN-aware). A series with no observed actuals yields NaN.
+    observed = ~np.isnan(actual)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", category=RuntimeWarning)
+        return np.count_nonzero(
             (upper_forecast >= actual) & (lower_forecast <= actual), axis=0
-        )
-        / actual.shape[0]
-    )
+        ) / np.count_nonzero(observed, axis=0)
 
 
 def contour(A, F):
