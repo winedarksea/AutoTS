@@ -450,25 +450,26 @@ def _nan_column_quantile(values, quantile):
 def seasonal_difference_margin(
     values, lag, forecast_length, prediction_interval, max_distinct_seasons=24
 ):
-    """Symmetric interval half-width for a tiled seasonal forecast.
+    """Symmetric interval half-width, array (forecast_length, n_series).
 
-    Row h of the forecast repeats y[T - k * lag] with k = h // lag + 1, so its error is
-    distributed as y[t] - y[t - k * lag]. The central `prediction_interval` margin is the
-    matching quantile of |y[t] - y[t - k * lag]|: on stationary data it stays flat, on
-    trending or random-walk data it widens, without assuming either (z * sqrt(k) * std
-    over-covered at 95-99% for 80% asked on stationary seasonal series). This is exact
-    for a single-lag 'lastvalue' forecast; for mean/median or lag_2 it is an approximation.
+    Forecast row h repeats y[T - k * lag], k = h // lag + 1, so the margin is the
+    `prediction_interval` quantile of |y[t] - y[t - k * lag]|: wider on trending or
+    random-walk data, flat on stationary data, with no assumed model. A z * sqrt(k)
+    * std margin over-covers stationary seasonal data. Exact for single-lag
+    'lastvalue'; approximate for mean/median or lag_2.
 
-    A k is usable while at least one full season of differences remains; larger k reuse
-    the largest usable one. Beyond `max_distinct_seasons` distinct k, the margin is
-    computed on a geometric grid of k and interpolated (lag 1 with a long horizon).
-    A k with no usable differences for a series takes the nearest smaller k's margin
-    (forward fill), then the nearest larger k's for leading gaps; only a series with no
-    differences at any k gets 0.
-    Returns array (forecast_length, n_series).
+    k past the largest usable season (one full season of differences left) reuses
+    that k. Past `max_distinct_seasons` distinct k, margins are interpolated on a
+    geometric grid. A k with no differences takes the nearest smaller k's margin,
+    else the nearest larger one's.
+
+    NaN if a series has no differences at any k, or for all series when lag >= rows.
+    The caller substitutes another interval for those.
     """
     rows = values.shape[0]
-    lag = max(min(int(lag), rows - 1), 1)
+    lag = max(int(lag), 1)
+    if lag >= rows:
+        return np.full((forecast_length, values.shape[1]), np.nan)
     seasons_ahead = np.arange(forecast_length) // lag + 1
     usable_max = max((rows - lag) // lag, 1)
     seasons_ahead = np.minimum(seasons_ahead, usable_max)
@@ -491,9 +492,7 @@ def seasonal_difference_margin(
     # infinities come from unbounded differences, treated as missing so they are filled too
     grid_margins = np.where(np.isfinite(grid_margins), grid_margins, np.nan)
     # column-wise fills: a missing k borrows from the nearest smaller k, then the larger one
-    grid_margins = (
-        pd.DataFrame(grid_margins).ffill(axis=0).bfill(axis=0).fillna(0.0).to_numpy()
-    )
+    grid_margins = pd.DataFrame(grid_margins).ffill(axis=0).bfill(axis=0).to_numpy()
     if len(grid) == len(distinct):
         lookup = np.searchsorted(grid, seasons_ahead)
         return grid_margins[lookup]
@@ -580,11 +579,10 @@ class SeasonalNaive(ModelObject):
                 np.arange(self.lag_1), int(np.ceil(df_length / self.lag_1))
             )
             tile_index = tile_index[len(tile_index) - (df_length) :]
-            df.index = tile_index
             if self.method == "median":
-                self.tile_values_lag_1 = df.groupby(level=0).median()
+                self.tile_values_lag_1 = df.groupby(tile_index).median()
             else:
-                self.tile_values_lag_1 = df.groupby(level=0).mean()
+                self.tile_values_lag_1 = df.groupby(tile_index).mean()
             if str(self.lag_2).isdigit():
                 if self.lag_2 == 1:
                     self.tile_values_lag_2 = df.tail(self.lag_2)
@@ -593,11 +591,10 @@ class SeasonalNaive(ModelObject):
                         np.arange(self.lag_2), int(np.ceil(df_length / self.lag_2))
                     )
                     tile_index = tile_index[len(tile_index) - (df_length) :]
-                    df.index = tile_index
                     if self.method == "median":
-                        self.tile_values_lag_2 = df.groupby(level=0).median()
+                        self.tile_values_lag_2 = df.groupby(tile_index).median()
                     else:
-                        self.tile_values_lag_2 = df.groupby(level=0).mean()
+                        self.tile_values_lag_2 = df.groupby(tile_index).mean()
         else:
             self.method == 'lastvalue'
             self.tile_values_lag_1 = df.tail(self.lag_1)
@@ -661,6 +658,18 @@ class SeasonalNaive(ModelObject):
                 )
                 upper_forecast = df + margin
                 lower_forecast = df - margin
+                # too short for seasonal
+                no_margin = np.isnan(margin).any(axis=0)
+                if no_margin.any():
+                    fallback_columns = df.columns[no_margin]
+                    fallback_upper, fallback_lower = Point_to_Probability(
+                        self.df_train[fallback_columns],
+                        df[fallback_columns],
+                        method='inferred_normal',
+                        prediction_interval=self.prediction_interval,
+                    )
+                    upper_forecast[fallback_columns] = fallback_upper
+                    lower_forecast[fallback_columns] = fallback_lower
             else:
                 upper_forecast, lower_forecast = Point_to_Probability(
                     self.df_train,

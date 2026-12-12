@@ -150,18 +150,46 @@ class TestSeasonalNaiveInterval(unittest.TestCase):
             "seasonal_residual",
         )
 
-    def test_series_without_history_gets_a_zero_margin_not_nan(self):
+    def test_series_without_differences_takes_the_default_interval(self):
         df = seasonal_frame(rows=72)
         df["b"] = np.nan
-        df.iloc[-1, 1] = 3.0
-        prediction = (
+        df.iloc[-2:, 1] = [3.0, 4.0]
+        residual = (
             SeasonalNaive(frequency="h", lag_1=24, interval_method="seasonal_residual")
             .fit(df)
             .predict(12)
         )
-        self.assertTrue(np.isfinite(prediction.upper_forecast["a"]).all())
-        margin_b = (prediction.upper_forecast - prediction.forecast)["b"]
-        self.assertTrue((margin_b.dropna() == 0).all())
+        default = SeasonalNaive(frequency="h", lag_1=24).fit(df).predict(12)
+        self.assertTrue(np.isfinite(residual.upper_forecast["a"]).all())
+        # 'a' keeps its own seasonal margin, 'b' falls back to inferred_normal
+        self.assertFalse(
+            np.allclose(residual.upper_forecast["a"], default.upper_forecast["a"])
+        )
+        pd.testing.assert_series_equal(
+            residual.upper_forecast["b"], default.upper_forecast["b"]
+        )
+        pd.testing.assert_series_equal(
+            residual.lower_forecast["b"], default.lower_forecast["b"]
+        )
+
+    def test_lag_at_least_history_uses_default_interval_not_a_clamped_lag(self):
+        # lag 12 on 10 rows: no pair spans a season, so no seasonal margin exists
+        df = seasonal_frame(rows=10)
+        residual = (
+            SeasonalNaive(lag_1=12, interval_method="seasonal_residual")
+            .fit(df)
+            .predict(15)
+        )
+        default = SeasonalNaive(lag_1=12).fit(df).predict(15)
+        pd.testing.assert_frame_equal(residual.upper_forecast, default.upper_forecast)
+        pd.testing.assert_frame_equal(residual.lower_forecast, default.lower_forecast)
+
+    def test_mean_and_median_fit_leave_the_callers_index_alone(self):
+        df = seasonal_frame(rows=24 * 5)
+        original_index = df.index.copy()
+        for method in ("mean", "median"):
+            SeasonalNaive(frequency="h", method=method, lag_1=24, lag_2=7).fit(df)
+            pd.testing.assert_index_equal(df.index, original_index)
 
 
 if __name__ == "__main__":
@@ -196,7 +224,7 @@ class TestSeasonalResidualMarginGaps(unittest.TestCase):
         self.assertTrue((np.diff(margin) >= 0).all())
         np.testing.assert_allclose(margin, [2.0, 2.0, 2.0, 2.0])
 
-    def test_all_nan_series_gets_zero_and_leaves_other_series_unchanged(self):
+    def test_all_nan_series_gets_nan_and_leaves_other_series_unchanged(self):
         rng = np.random.default_rng(4)
         series_a = rng.normal(0, 1, (60, 1))
         with_empty = np.hstack([series_a, np.full((60, 1), np.nan)])
@@ -209,13 +237,15 @@ class TestSeasonalResidualMarginGaps(unittest.TestCase):
         self.assertTrue(np.isfinite(alone).all())
         self.assertTrue((alone > 0).all())
         np.testing.assert_allclose(together[:, 0], alone[:, 0])
-        np.testing.assert_array_equal(together[:, 1], 0.0)
+        # NaN tells predict to substitute the default interval for that series
+        self.assertTrue(np.isnan(together[:, 1]).all())
 
-    def test_single_row_history_gives_zero_margin_without_error(self):
+    def test_single_row_history_gives_nan_margin_without_error(self):
         margin = seasonal_difference_margin(
             np.array([[5.0]]), lag=2, forecast_length=3, prediction_interval=0.9
         )
-        np.testing.assert_array_equal(margin, np.zeros((3, 1)))
+        self.assertTrue(np.isnan(margin).all())
+        self.assertEqual(margin.shape, (3, 1))
 
     def test_single_row_history_predicts_finite_interval(self):
         df = pd.DataFrame(

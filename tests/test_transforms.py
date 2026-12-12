@@ -394,6 +394,32 @@ class TestTransforms(unittest.TestCase):
         self.assertEqual(transformed.shape, df.shape)
         self.assertEqual(transformer.inverse_transform(transformed).shape, df.shape)
 
+    def test_cointegration_failure_state_does_not_stick(self):
+        """A failed transform after a good fit must not flip the instance to identity
+        (inverse_transform would then return coint_* columns as if original), and a
+        refit must clear an earlier failure."""
+        from autots.tools.transform import CointegrationTransformer
+
+        rng = np.random.default_rng(1)
+        index = pd.date_range('2020-01-01', periods=200, freq='h')
+        common = rng.normal(size=(200, 1)).cumsum(axis=0)
+        df = pd.DataFrame(common + rng.normal(size=(200, 6)), index=index)
+        transformer = CointegrationTransformer(n_components=3, max_components=5)
+        transformed = transformer.fit_transform(df)
+        self.assertFalse(transformer.failed_fit)
+        with self.assertRaises(ValueError):
+            transformer.transform(df.iloc[:, :3])
+        self.assertFalse(transformer.failed_fit)
+        restored = transformer.inverse_transform(transformed)
+        self.assertEqual(list(restored.columns), list(df.columns))
+
+        refit = CointegrationTransformer(min_periods=1000)
+        refit.fit(df)
+        self.assertTrue(refit.failed_fit)
+        refit.min_periods = 10
+        refit.fit(df)
+        self.assertFalse(refit.failed_fit)
+
     def test_historic_values_basic(self):
         """Test HistoricValues transformer basic functionality."""
         df = load_daily(long=False)[:50]  # Small dataset for testing

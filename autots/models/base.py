@@ -1446,12 +1446,26 @@ class PredictionObject(object):
         if len(series_weights) != self.forecast.shape[1]:
             series_weights = {col: series_weights[col] for col in self.forecast.columns}
 
-        # min_count=1: a metric that is NaN on every series stays NaN. A plain
-        # skipna sum turned it into 0, the best possible value, so a diverged model
-        # whose custom metric was NaN won selection outright.
-        self.avg_metrics_weighted = (self.per_series_metrics * series_weights).sum(
-            axis=1, skipna=True, min_count=1
-        ) / sum(series_weights.values())
+        # min_count=1: a metric that is NaN on every series stays NaN.
+        # the denominator counts only series where the metric exists
+        weight_array = (
+            pd.Series(series_weights)
+            .reindex(self.per_series_metrics.columns)
+            .fillna(0.0)
+            .to_numpy(dtype=float)
+        )
+        metric_array = self.per_series_metrics.to_numpy(dtype=float)
+        metric_present = ~np.isnan(metric_array)
+        # nansum also skips inf * 0 weight, as the pandas skipna sum did
+        with np.errstate(invalid='ignore'):
+            weighted_sum = np.nansum(metric_array * weight_array, axis=1)
+        present_weight = (metric_present * weight_array).sum(axis=1)
+        with np.errstate(divide='ignore', invalid='ignore'):
+            weighted_mean = weighted_sum / present_weight
+        weighted_mean[present_weight == 0] = np.nan
+        self.avg_metrics_weighted = pd.Series(
+            weighted_mean, index=self.per_series_metrics.index
+        )
         self.avg_metrics = self.per_series_metrics.mean(axis=1, skipna=True)
         if False:
             # vn1 temporary

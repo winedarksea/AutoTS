@@ -3088,6 +3088,9 @@ class CointegrationTransformer(EmptyTransformer):
         Args:
             df (pandas.DataFrame): Input dataframe with time series data
         """
+        # a refit starts clean: a failure from an earlier fit must not stick
+        self.failed_fit = False
+        self.components_ = None
         try:
             # Input validation
             if df.shape[1] < 2:
@@ -3192,9 +3195,9 @@ class CointegrationTransformer(EmptyTransformer):
             return pd.DataFrame(transformed, index=df.index, columns=col_names)
 
         except Exception as e:
-            # identity on failure, so the series count is preserved end to end
-            self.failed_fit = True
-            return df.copy()
+            raise ValueError(
+                f"CointegrationTransformer.transform failed after fit: {repr(e)}"
+            ) from e
 
     def inverse_transform(self, df, trans_method: str = "forecast"):
         """Inverse transform from cointegration space back to original space.
@@ -3243,7 +3246,14 @@ class CointegrationTransformer(EmptyTransformer):
         Returns:
             pandas.DataFrame: Transformed dataframe
         """
-        return self.fit(df).transform(df)
+        self.fit(df)
+        try:
+            return self.transform(df)
+        except ValueError:
+            # identity on failure, so the series count is preserved end to end; the
+            # flag makes inverse_transform an identity too
+            self.failed_fit = True
+            return df.copy()
 
     @staticmethod
     def get_new_params(method: str = "random"):

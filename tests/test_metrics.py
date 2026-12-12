@@ -156,31 +156,33 @@ class TestMetrics(unittest.TestCase):
                 "custom",
             ],
         )
+        # metrics NaN on the all-NaN series 'c' average over the series that have
+        # them (weights 10 + 1), not all 12 weight, which deflated them by 11/12
         known_avg_metrics_weighted = pd.Series(
             [
-                6.667,
-                0.333,
-                0.527,
-                0.089,
+                7.273,
+                0.364,
+                0.575,
+                0.097,
                 4.000,
                 0,
                 0,
                 -0.833,
-                0.207,
+                0.225,
                 0.833,
-                0.207,
-                0.589,  # spl
+                0.225,
+                0.643,  # spl
                 0.567,
                 0.717,
                 0.833,
                 0.883,
                 1.127,
-                0.208,
+                0.227,
                 1.234,
                 0.444,
-                2.893,
-                0.044,
-                0.133,
+                3.156,
+                0.048,
+                0.145,
                 0.952,
             ],
             index=[
@@ -510,6 +512,46 @@ class TestAllNaNMetricIsNotBest(unittest.TestCase):
         )
         score = generate_score(results, {"custom_weighting": 1}, 0.9)
         self.assertGreater(score.iloc[0], score.iloc[1])
+
+
+class TestWeightedMetricDenominator(unittest.TestCase):
+    """Series a model leaves NaN must not deflate its weighted metric."""
+
+    def test_nan_interval_series_does_not_lower_spl(self):
+        index = pd.date_range("2024-01-01", periods=12, freq="D")
+        rng = np.random.default_rng(0)
+        actual = pd.DataFrame(
+            rng.normal(10, 1, (12, 4)), index=index, columns=list("abcd")
+        )
+        df_train = pd.DataFrame(rng.normal(10, 1, (40, 4)), columns=list("abcd"))
+        forecast = actual + 0.5
+        upper, lower = forecast + 0.2, forecast - 0.2
+
+        def evaluate(upper_forecast, lower_forecast):
+            prediction = PredictionObject(
+                forecast=forecast,
+                upper_forecast=upper_forecast,
+                lower_forecast=lower_forecast,
+                prediction_interval=0.9,
+            )
+            prediction.evaluate(actual, df_train=df_train)
+            return prediction
+
+        full = evaluate(upper, lower)
+        nan_upper, nan_lower = upper.copy(), lower.copy()
+        nan_upper[["c", "d"]] = np.nan
+        nan_lower[["c", "d"]] = np.nan
+        partial = evaluate(nan_upper, nan_lower)
+        per_series_spl = full.per_series_metrics.loc["spl"]
+        # the weighted spl is the mean over the series that have one
+        self.assertAlmostEqual(
+            partial.avg_metrics_weighted["spl"], per_series_spl[["a", "b"]].mean()
+        )
+        np.testing.assert_allclose(
+            full.avg_metrics_weighted["spl"], per_series_spl.mean()
+        )
+        # unaffected metrics keep their full-panel value
+        self.assertAlmostEqual(partial.avg_metrics_weighted["mae"], 0.5)
 
 
 class TestSmapeBothZero(unittest.TestCase):
