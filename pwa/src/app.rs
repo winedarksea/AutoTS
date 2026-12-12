@@ -2090,7 +2090,9 @@ pub fn App() -> impl IntoView {
                 "AutoTS on GitHub"
             </a>
             <span class="md-footer-sep" aria-hidden="true">"·"</span>
-            <a href="/llms.txt" target="_blank" rel="noopener">"llms.txt"</a>
+            // Relative: the app is served under a sub-path (/forecasting/app/),
+            // so "/llms.txt" would resolve to the host root and 404.
+            <a href="llms.txt" target="_blank" rel="noopener" type="text/plain">"llms.txt"</a>
         </footer>
     }
 }

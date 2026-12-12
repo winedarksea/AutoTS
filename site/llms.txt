@@ -1,0 +1,16 @@
+# Sirith LLC
+
+> Sirith LLC builds software at the intersection of technology and clarity.
+> Its main public product is a free, open-source forecasting app that runs
+> entirely in the browser, built on the AutoTS Python library.
+
+## Forecasting
+
+- [Forecasting app](https://sirith.com/forecasting/app/): upload a spreadsheet and get an automated time-series forecast. Everything runs locally in the browser through Pyodide, with no server, no account and no API key.
+- [Forecasting app guide for LLMs](https://sirith.com/forecasting/app/llms.txt): the app's command API, data shapes and a step-by-step workflow for scripts and agents.
+- [Forecasting overview](https://sirith.com/forecasting): a short description of the app.
+
+## Source
+
+- [AutoTS](https://github.com/winedarksea/AutoTS): the open-source Python forecasting library behind the app. The browser app lives in its `pwa/` folder, and an MCP server ships with `pip install autots[mcp]`.
+- [GitHub](https://github.com/winedarksea): other projects.

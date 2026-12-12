@@ -100,7 +100,17 @@ async function runtimePackageResponse(request) {
   }
 }
 
+// Only the scope root and index.html are the app shell. Other in-scope
+// navigations (e.g. opening llms.txt in a new tab) must not be stored as
+// index.html, or the offline shell would be replaced by a text file.
+function isAppShellNavigation(request) {
+  const pathname = new URL(request.url).pathname;
+  const scopePathname = new URL(self.registration.scope).pathname;
+  return pathname === scopePathname || pathname === `${scopePathname}index.html`;
+}
+
 async function navigationResponse(request) {
+  if (!isAppShellNavigation(request)) return cacheFirst(request);
   const cache = await caches.open(CACHE_NAME);
   try {
     const response = await fetch(request);

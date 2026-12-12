@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <!-- Its presence makes Cloudflare Pages return real 404s instead of serving
+       index.html for every unknown path (its SPA fallback). -->
+  <title>Page not found – Sirith LLC</title>
+  <meta name="robots" content="noindex" />
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/tailwindcss@2.2.19/dist/tailwind.min.css">
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png">
+  <link rel="apple-touch-icon" href="/favicon-180.png">
+</head>
+<body class="bg-gray-900 text-gray-100 flex flex-col items-center justify-center min-h-screen text-center px-4">
+  <div class="max-w-2xl">
+    <h1 class="text-4xl sm:text-5xl font-bold mb-4 tracking-tight">Page not found</h1>
+    <p class="text-gray-300 mb-8 text-lg">There's nothing at this address.</p>
+
+    <div class="space-x-4">
+      <a href="/" class="inline-block bg-indigo-600 hover:bg-indigo-700 text-white font-semibold py-2 px-4 rounded transition">Sirith home</a>
+      <a href="/forecasting" class="inline-block border border-indigo-400 text-indigo-300 hover:bg-gray-800 font-semibold py-2 px-4 rounded transition">📈 Forecasting</a>
+    </div>
+  </div>
+</body>
+</html>

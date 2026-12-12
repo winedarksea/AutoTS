@@ -38,6 +38,8 @@
   --md-on-surface-variant: #46494a;
   --md-outline: #79766e;
   --md-outline-variant: #ccc8bc;
+  /* Low-emphasis footer links; dark mode steps down to outline so they recede. */
+  --md-footer-link: var(--md-on-surface-variant);
 
   /* Primary — Aegean cyan (darker tone for contrast on light) */
   --md-primary: #00696e;
@@ -121,6 +123,7 @@
   --md-on-surface-variant: #bfc8c8;
   --md-outline: #899392;
   --md-outline-variant: #3f484a;
+  --md-footer-link: var(--md-outline);
 
   --md-primary: #56d6ec;
   --md-on-primary: #003640;
@@ -176,6 +179,7 @@
     --md-on-surface-variant: #bfc8c8;
     --md-outline: #899392;
     --md-outline-variant: #3f484a;
+    --md-footer-link: var(--md-outline);
 
     --md-primary: #56d6ec;
     --md-on-primary: #003640;
@@ -383,7 +387,7 @@ body {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  color: var(--md-on-surface-variant);
+  color: var(--md-footer-link);
   text-decoration: none;
   border-radius: 4px;
 }

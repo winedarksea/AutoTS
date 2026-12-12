@@ -120,6 +120,31 @@ vm.runInContext(
   await fetchPromise;
   assert.equal(cachedRequests.length, cachedRequestCount);
 
+  // Opening llms.txt from the footer is an in-scope navigation; it must be
+  // cached under its own URL, never written over the index.html app shell.
+  const shellUrl = 'https://example.test/app/index.html';
+  const shellWritesBefore = cachedRequests.filter((url) => url === shellUrl).length;
+  handlers.fetch({
+    request: { method: 'GET', mode: 'navigate', url: 'https://example.test/app/llms.txt' },
+    respondWith: (promise) => { fetchPromise = promise; },
+  });
+  await fetchPromise;
+  assert.ok(cachedRequests.includes('https://example.test/app/llms.txt'));
+  assert.equal(
+    cachedRequests.filter((url) => url === shellUrl).length,
+    shellWritesBefore
+  );
+
+  handlers.fetch({
+    request: { method: 'GET', mode: 'navigate', url: 'https://example.test/app/' },
+    respondWith: (promise) => { fetchPromise = promise; },
+  });
+  await fetchPromise;
+  assert.equal(
+    cachedRequests.filter((url) => url === shellUrl).length,
+    shellWritesBefore + 1
+  );
+
   console.log('service worker tests passed');
 })().catch((error) => {
   console.error(error);

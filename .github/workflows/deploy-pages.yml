@@ -4,6 +4,9 @@
 #   /                  -> site/index.html              (Sirith landing, "Try Forecasting")
 #   /forecasting       -> site/forecasting/index.html  (forecasting landing)
 #   /forecasting/app/  -> pwa/dist/*                    (Leptos + Pyodide PWA)
+#   /llms.txt          -> site/llms.txt                 (index; links the app's own llms.txt)
+#   unknown paths      -> site/404.html                 (real 404; without it Pages serves
+#                                                        index.html for every path)
 #
 # Requires repo secrets CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN (the API token
 # needs the "Cloudflare Pages: Edit" permission).
