@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 use wasm_bindgen::{JsCast, JsValue};
 
 use crate::cache_view::{durable_cache_summary, storage_usage_view};
+use crate::chart_scale::YScaleMode;
 use crate::client::{
     call_tool, cancel_forecast, init_runtime, install_app, set_install_handler,
     set_lifecycle_handler, set_progress_handler,
@@ -24,10 +25,24 @@ use crate::model::{
 use crate::status_view::SessionStatusPanel;
 use crate::storage;
 use crate::svg::{self, ChartOutput, FeatureKind, FeatureKindSet, FeatureMarker};
+use crate::y_scale_control::y_scale_control;
+use crate::y_scale_start::starting_y_scale_mode;
 
 type Overrides = Vec<Vec<Option<f64>>>;
 
 const DEFAULT_SAMPLE_DATASET: &str = "daily";
+
+/// Y-scale a freshly loaded dataset opens in, judged on the selected series.
+fn starting_mode_for_selection(wide: &WideData, selection: &[bool]) -> YScaleMode {
+    let selected: Vec<&[f64]> = wide
+        .series
+        .iter()
+        .zip(selection)
+        .filter(|(_, &on)| on)
+        .map(|(series, _)| series.values.as_slice())
+        .collect();
+    starting_y_scale_mode(&selected)
+}
 
 /// Per-chart interaction state (pointer hover + drag-to-zoom). All fields are
 /// `RwSignal`, so the struct is `Copy` and cheap to pass to view helpers.
@@ -764,6 +779,10 @@ pub fn App() -> impl IntoView {
     let forecast_ui = ChartUi::new();
     let features_on = create_rw_signal(FeatureKindSet::all());
     let show_bands = create_rw_signal(false);
+    // Shared by both charts; reset per dataset load, then owned by the user.
+    let y_scale_mode = create_rw_signal(YScaleMode::Linear);
+    let independent_available =
+        Signal::derive(move || sel_set.get().iter().filter(|&&on| on).count() > 1);
     let series_menu_open = create_rw_signal(false);
     let forecast_series_menu_open = create_rw_signal(false);
 
@@ -860,6 +879,7 @@ pub fn App() -> impl IntoView {
         feature_error.set(None);
         features_on.set(FeatureKindSet::all());
         show_bands.set(false);
+        y_scale_mode.set(YScaleMode::Linear);
         history_ui.zoom.set(None);
         forecast_ui.zoom.set(None);
         sel_set.set(vec![true]);
@@ -881,7 +901,9 @@ pub fn App() -> impl IntoView {
             };
             let series_count = wide.series.len();
             let row_count = wide.datetime.len();
-            sel_set.set(wide.initial_series_selection());
+            let selection = wide.initial_series_selection();
+            y_scale_mode.set(starting_mode_for_selection(&wide, &selection));
+            sel_set.set(selection);
             history.set(Some(wide));
 
             let artifact = storage::dataset_artifact(
@@ -1333,7 +1355,9 @@ pub fn App() -> impl IntoView {
 
                 data_id.set(Some(runtime_id));
                 active_dataset_artifact_id.set(Some(parent_id));
-                sel_set.set(history_wide.initial_series_selection());
+                let selection = history_wide.initial_series_selection();
+                y_scale_mode.set(starting_mode_for_selection(&history_wide, &selection));
+                sel_set.set(selection);
                 history.set(Some(history_wide));
                 report.set(
                     dataset_artifact
@@ -1472,6 +1496,7 @@ pub fn App() -> impl IntoView {
         let dmap = date_index_map(&h.datetime);
         let enabled = features_on.get();
         let zoom = history_ui.zoom.get();
+        let scale_mode = y_scale_mode.get();
 
         let visible: Vec<(usize, &crate::model::SeriesData)> = h
             .series
@@ -1507,6 +1532,7 @@ pub fn App() -> impl IntoView {
             &markers,
             enabled,
             gran,
+            scale_mode,
         );
         history_ui.set_output(out);
     });
@@ -1526,6 +1552,7 @@ pub fn App() -> impl IntoView {
         let bands = show_bands.get();
         let enabled = features_on.get();
         let zoom = forecast_ui.zoom.get();
+        let scale_mode = y_scale_mode.get();
         let gran = infer_granularity(&fc.datetime);
         let dmap = date_index_map(&h.datetime);
 
@@ -1590,6 +1617,7 @@ pub fn App() -> impl IntoView {
             &markers,
             enabled,
             gran,
+            scale_mode,
         );
         forecast_ui.set_output(out);
     });
@@ -1877,6 +1905,7 @@ pub fn App() -> impl IntoView {
                         <div class="md-chart-controls" style="margin-top:8px">
                             {(names.len() > 1)
                                 .then(|| series_picker(names.clone(), sel_set, series_menu_open))}
+                            {y_scale_control(y_scale_mode, independent_available)}
                             {move || history_ui.zoom.get().is_some().then(|| view! {
                                 <button type="button" class="md-btn text"
                                     on:click=move |_| history_ui.zoom.set(None)>
@@ -1966,6 +1995,7 @@ pub fn App() -> impl IntoView {
                             (names.len() > 1)
                                 .then(|| series_picker(names, sel_set, forecast_series_menu_open))
                         }}
+                        {y_scale_control(y_scale_mode, independent_available)}
                         <button
                             type="button"
                             class="md-toggle-chip"

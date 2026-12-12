@@ -146,8 +146,20 @@ pub fn fmt_date(s: &str, g: Granularity) -> String {
     }
 }
 
+/// True when the two dates fall in different calendar years. Day/week ticks
+/// need the year then: without it a multi-year window reads "1 Jan … 8 Nov",
+/// which looks like a reversed axis.
+pub fn spans_calendar_years(first: &str, last: &str) -> bool {
+    match (parse(first), parse(last)) {
+        (Some(a), Some(b)) => a.y != b.y,
+        _ => false,
+    }
+}
+
 /// Compact axis-tick label (narrower than the tooltip's `fmt_date`).
-pub fn fmt_tick(s: &str, g: Granularity) -> String {
+/// `with_year` adds `'YY` to day/week ticks (see [`spans_calendar_years`]);
+/// the other granularities already carry or don't need the year.
+pub fn fmt_tick(s: &str, g: Granularity, with_year: bool) -> String {
     let Some(p) = parse(s) else {
         return s.chars().take(10).collect();
     };
@@ -155,6 +167,9 @@ pub fn fmt_tick(s: &str, g: Granularity) -> String {
     match g {
         Granularity::Year => format!("{}", p.y),
         Granularity::Month => format!("{} '{:02}", mon, (p.y.rem_euclid(100))),
+        Granularity::Week | Granularity::Day if with_year => {
+            format!("{} {} '{:02}", p.d, mon, p.y.rem_euclid(100))
+        }
         Granularity::Week | Granularity::Day => format!("{} {}", p.d, mon),
         Granularity::Hour | Granularity::Minute => format!("{:02}:{:02}", p.h, p.mi),
     }
@@ -195,6 +210,15 @@ mod tests {
     fn calculates_calendar_date_span_across_leap_day() {
         assert_eq!(date_span_days("2024-02-28", "2024-03-01"), Some(2));
         assert_eq!(date_span_days("2024-03-01", "2024-02-28"), Some(-2));
+    }
+
+    #[test]
+    fn day_ticks_carry_year_only_across_years() {
+        assert!(spans_calendar_years("2017-01-01", "2024-11-08"));
+        assert!(!spans_calendar_years("2024-08-01", "2024-11-08"));
+        assert_eq!(fmt_tick("2017-01-01", Granularity::Day, true), "1 Jan '17");
+        assert_eq!(fmt_tick("2024-11-08", Granularity::Day, false), "8 Nov");
+        assert_eq!(fmt_tick("2024-11-08", Granularity::Month, false), "Nov '24");
     }
 
     #[test]

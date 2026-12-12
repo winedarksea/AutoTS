@@ -1,5 +1,7 @@
 mod app;
+mod axis_tick_labels;
 mod cache_view;
+mod chart_scale;
 mod client;
 mod dates;
 mod job;
@@ -8,6 +10,8 @@ mod status_view;
 mod storage;
 mod svg;
 mod theme;
+mod y_scale_control;
+mod y_scale_start;
 
 use leptos::*;
 

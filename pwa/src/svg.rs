@@ -9,7 +9,10 @@
 //! cursor through the [`ChartGeom`] returned alongside the SVG string, so the
 //! SVG can stay a static string injected via `inner_html`.
 
-use crate::dates::{fmt_tick, Granularity};
+use crate::chart_scale::{
+    finite_min_max, finite_min_max_with_smallest_nonzero, YScale, YScaleMode,
+};
+use crate::dates::{fmt_tick, spans_calendar_years, Granularity};
 
 pub const VB_W: f64 = 920.0;
 pub const VB_H: f64 = 340.0;
@@ -149,23 +152,12 @@ impl FeatureKindSet {
 pub struct ChartGeom {
     pub base_idx: usize,
     pub n_local: usize,
-    pub lo: f64,
-    pub hi: f64,
     pub xstep: f64,
 }
 
 impl ChartGeom {
-    fn plot_h() -> f64 {
-        H - PAD_T - PAD_B
-    }
     pub fn vbx_of_abs(&self, abs: usize) -> f64 {
         PAD_L + (abs as f64 - self.base_idx as f64) * self.xstep
-    }
-    pub fn y_of(&self, v: f64) -> f64 {
-        if (self.hi - self.lo).abs() < f64::EPSILON {
-            return PAD_T + Self::plot_h() * 0.5;
-        }
-        PAD_T + Self::plot_h() * (1.0 - (v - self.lo) / (self.hi - self.lo))
     }
     /// Nearest absolute data index for a viewBox-space x coordinate.
     pub fn index_at_vbx(&self, vbx: f64) -> usize {
@@ -183,24 +175,32 @@ pub struct ChartOutput {
     pub geom: ChartGeom,
 }
 
-fn finite_min_max(slices: &[&[f64]]) -> Option<(f64, f64)> {
-    let mut lo = f64::INFINITY;
-    let mut hi = f64::NEG_INFINITY;
-    for s in slices {
-        for &v in *s {
-            if v.is_finite() {
-                lo = lo.min(v);
-                hi = hi.max(v);
-            }
-        }
+/// Plot-height of the drawable area in viewBox units.
+fn plot_h() -> f64 {
+    H - PAD_T - PAD_B
+}
+
+/// Clearance kept between the data extremes and the top/bottom gridlines:
+/// marker radius (4) + its stroke + half the line width, so a glyph on a peak
+/// never sits on the frame line or its label.
+const EDGE_CLEARANCE_PX: f64 = 8.0;
+
+/// A y-scale placed in the plot. Log and Independent scales end exactly at
+/// the data extremes, so they are drawn `inset_px` in from the frame; the
+/// shared Linear scale already rounds its bounds outward past the data
+/// (see `YScale::linear_nice`) and uses no inset.
+#[derive(Clone, Copy)]
+struct YPlacement {
+    scale: YScale,
+    inset_px: f64,
+}
+
+impl YPlacement {
+    fn y_of_fraction(&self, frac: f64) -> f64 {
+        PAD_T + self.inset_px + (plot_h() - 2.0 * self.inset_px) * (1.0 - frac)
     }
-    if lo.is_finite() && hi.is_finite() {
-        if (hi - lo).abs() < f64::EPSILON {
-            return Some((lo - 1.0, hi + 1.0));
-        }
-        Some((lo, hi))
-    } else {
-        None
+    fn y_of(&self, v: f64) -> f64 {
+        self.y_of_fraction(self.scale.fraction_of_height(v))
     }
 }
 
@@ -228,15 +228,15 @@ const MAX_GAP_BRIDGE: f64 = 4.0;
 /// Build an SVG path "M…L…" from (local-x-index, value) points. Short runs of
 /// non-finite values are bridged with a connecting line (so the line doesn't
 /// fragment when zoomed); gaps wider than [`MAX_GAP_BRIDGE`] break the pen.
-fn path_from(points: &[(f64, f64)], geom: &ChartGeom) -> String {
+fn path_from(points: &[(f64, f64)], xstep: f64, place: &YPlacement) -> String {
     let mut d = String::new();
     let mut prev_lx: Option<f64> = None;
     for &(lx, v) in points {
         if !v.is_finite() {
             continue; // skip missing data; decide below whether to bridge it
         }
-        let x = PAD_L + lx * geom.xstep;
-        let y = geom.y_of(v);
+        let x = PAD_L + lx * xstep;
+        let y = place.y_of(v);
         let bridge = matches!(prev_lx, Some(p) if lx - p <= MAX_GAP_BRIDGE);
         if bridge {
             d.push_str(&format!(" L{x:.1} {y:.1}"));
@@ -251,7 +251,12 @@ fn path_from(points: &[(f64, f64)], geom: &ChartGeom) -> String {
 /// Filled uncertainty-band polygon between `upper` and `lower` over the same
 /// local-x points (forward along upper, back along lower). Only emitted over the
 /// maximal contiguous finite run.
-fn band_path(points_upper: &[(f64, f64)], points_lower: &[(f64, f64)], geom: &ChartGeom) -> String {
+fn band_path(
+    points_upper: &[(f64, f64)],
+    points_lower: &[(f64, f64)],
+    xstep: f64,
+    place: &YPlacement,
+) -> String {
     // Collect the contiguous prefix where both bounds are finite.
     let mut up = Vec::new();
     let mut lo = Vec::new();
@@ -268,13 +273,13 @@ fn band_path(points_upper: &[(f64, f64)], points_lower: &[(f64, f64)], geom: &Ch
     }
     let mut d = String::new();
     for (i, &(lx, u)) in up.iter().enumerate() {
-        let x = PAD_L + lx * geom.xstep;
-        let y = geom.y_of(u);
+        let x = PAD_L + lx * xstep;
+        let y = place.y_of(u);
         d.push_str(&format!("{}{x:.1} {y:.1}", if i == 0 { "M" } else { " L" }));
     }
     for &(lx, l) in lo.iter().rev() {
-        let x = PAD_L + lx * geom.xstep;
-        let y = geom.y_of(l);
+        let x = PAD_L + lx * xstep;
+        let y = place.y_of(l);
         d.push_str(&format!(" L{x:.1} {y:.1}"));
     }
     d.push_str(" Z");
@@ -333,7 +338,9 @@ pub fn legend_glyph(kind: FeatureKind) -> String {
 /// - `show_bands` fills the upper/lower uncertainty band behind the lines.
 /// - `markers` (per visible series, same order as `series`) draws detected-feature
 ///   glyphs for the kinds enabled in `enabled`.
-/// - The y-axis auto-scales to the combined range of everything visible.
+/// - `y_scale_mode`: Linear / Log share one axis over everything visible;
+///   Independent stretches each series to its own visible range (with 2+
+///   series; a single series renders as Linear since the two are identical).
 #[allow(clippy::too_many_arguments)]
 pub fn line_chart_ex(
     series: &[ChartSeries<'_>],
@@ -344,12 +351,11 @@ pub fn line_chart_ex(
     markers: &[Vec<FeatureMarker>],
     enabled: FeatureKindSet,
     gran: Granularity,
+    y_scale_mode: YScaleMode,
 ) -> ChartOutput {
     let empty_geom = ChartGeom {
         base_idx: 0,
         n_local: 0,
-        lo: 0.0,
-        hi: 1.0,
         xstep: 0.0,
     };
     if series.is_empty() {
@@ -428,21 +434,59 @@ pub fn line_chart_ex(
         });
     }
 
-    // Y scale over every visible value (incl. bands when shown).
-    let mut scale_slices: Vec<Vec<f64>> = Vec::new();
-    for w in &wins {
-        scale_slices.push(w.hist.iter().map(|p| p.1).collect());
-        scale_slices.push(w.fc.iter().map(|p| p.1).collect());
+    // Y scale(s) over every visible value (incl. bands when shown).
+    let visible_values = |w: &Win| -> Vec<Vec<f64>> {
+        let mut out = vec![
+            w.hist.iter().map(|p| p.1).collect::<Vec<f64>>(),
+            w.fc.iter().map(|p| p.1).collect(),
+        ];
         if show_bands {
-            scale_slices.push(w.up.iter().map(|p| p.1).collect());
-            scale_slices.push(w.lo.iter().map(|p| p.1).collect());
+            out.push(w.up.iter().map(|p| p.1).collect());
+            out.push(w.lo.iter().map(|p| p.1).collect());
         }
-    }
-    let refs: Vec<&[f64]> = scale_slices.iter().map(|v| v.as_slice()).collect();
+        out
+    };
+    let independent = y_scale_mode == YScaleMode::Independent && wins.len() > 1;
     // Preserve the chart frame and date axis for an all-missing selection.
     // An empty SVG makes the whole data card appear broken and hides the fact
     // that the chosen series simply has no observations in this window.
-    let (lo_v, hi_v) = finite_min_max(&refs).unwrap_or((0.0, 1.0));
+    let linear_range = |vals: &[Vec<f64>]| {
+        let refs: Vec<&[f64]> = vals.iter().map(|v| v.as_slice()).collect();
+        finite_min_max(&refs).unwrap_or((0.0, 1.0))
+    };
+    let linear_over = |vals: &[Vec<f64>]| {
+        let (lo, hi) = linear_range(vals);
+        YScale::linear(lo, hi)
+    };
+    // Independent with one series falls through to shared Linear (identical).
+    let shared_linear = !independent && y_scale_mode != YScaleMode::Log;
+    let inset_px = if shared_linear {
+        0.0
+    } else {
+        EDGE_CLEARANCE_PX
+    };
+    let scales: Vec<YScale> = if independent {
+        wins.iter()
+            .map(|w| linear_over(&visible_values(w)))
+            .collect()
+    } else {
+        let all: Vec<Vec<f64>> = wins.iter().flat_map(visible_values).collect();
+        let shared = if y_scale_mode == YScaleMode::Log {
+            let refs: Vec<&[f64]> = all.iter().map(|v| v.as_slice()).collect();
+            match finite_min_max_with_smallest_nonzero(&refs) {
+                Some((lo, hi, smallest)) => YScale::log(lo, hi, smallest),
+                None => YScale::linear(0.0, 1.0),
+            }
+        } else {
+            let (lo, hi) = linear_range(&all);
+            YScale::linear_nice(lo, hi, EDGE_CLEARANCE_PX / plot_h())
+        };
+        vec![shared; wins.len()]
+    };
+    let scales: Vec<YPlacement> = scales
+        .into_iter()
+        .map(|scale| YPlacement { scale, inset_px })
+        .collect();
 
     let plot_w = W - PAD_L - PAD_R;
     let xstep = if n_local > 1 {
@@ -453,8 +497,6 @@ pub fn line_chart_ex(
     let geom = ChartGeom {
         base_idx: a,
         n_local,
-        lo: lo_v,
-        hi: hi_v,
         xstep,
     };
 
@@ -463,22 +505,37 @@ pub fn line_chart_ex(
          xmlns=\"http://www.w3.org/2000/svg\">"
     );
 
-    // y gridlines + labels (5 ticks)
-    for t in 0..=4 {
-        let frac = t as f64 / 4.0;
-        let y = PAD_T + (H - PAD_T - PAD_B) * frac;
-        let val = hi_v - (hi_v - lo_v) * frac;
+    // y gridlines + labels. Independent mode has no shared numeric axis, so it
+    // keeps 5 plain gridlines and marks only the top/bottom as high/low.
+    let ticks: Vec<(f64, String)> = if independent {
+        (0..=4)
+            .map(|k| {
+                let frac = 1.0 - k as f64 / 4.0;
+                let label = match k {
+                    0 => "high".to_string(),
+                    4 => "low".to_string(),
+                    _ => String::new(),
+                };
+                (frac, label)
+            })
+            .collect()
+    } else {
+        scales[0].scale.ticks()
+    };
+    for (frac, label) in ticks {
+        let y = scales[0].y_of_fraction(frac);
         svg.push_str(&format!(
             "<line x1=\"{PAD_L:.0}\" y1=\"{y:.1}\" x2=\"{:.0}\" y2=\"{y:.1}\" \
              stroke=\"var(--md-outline-variant)\" stroke-width=\"1\"/>",
             W - PAD_R
         ));
-        svg.push_str(&format!(
-            "<text x=\"4\" y=\"{:.1}\" font-size=\"11\" \
-             fill=\"var(--md-on-surface-variant)\">{}</text>",
-            y + 4.0,
-            fmt_value(val),
-        ));
+        if !label.is_empty() {
+            svg.push_str(&format!(
+                "<text x=\"4\" y=\"{:.1}\" font-size=\"11\" \
+                 fill=\"var(--md-on-surface-variant)\">{label}</text>",
+                y + 4.0,
+            ));
+        }
     }
 
     // x-axis date labels — up to 5 minimal ticks over the visible window
@@ -489,6 +546,10 @@ pub fn line_chart_ex(
         .map(|s| s.as_str())
         .collect();
     if n_local > 0 {
+        let with_year = match (all_dates.get(a), all_dates.get(b)) {
+            (Some(first), Some(last)) => spans_calendar_years(first, last),
+            _ => false,
+        };
         let k = 5usize;
         let ticks: Vec<usize> = if n_local <= k {
             (0..n_local).collect()
@@ -504,8 +565,8 @@ pub fn line_chart_ex(
                 continue;
             }
             let x = PAD_L + local as f64 * xstep;
-            let lx = x.clamp(PAD_L + 26.0, W - PAD_R - 26.0);
-            let label = fmt_tick(date_str, gran);
+            let lx = x.clamp(PAD_L + 30.0, W - PAD_R - 30.0);
+            let label = fmt_tick(date_str, gran, with_year);
             svg.push_str(&format!(
                 "<line x1=\"{x:.1}\" y1=\"{axis_y:.1}\" x2=\"{x:.1}\" y2=\"{:.1}\" \
                  stroke=\"var(--md-outline-variant)\" stroke-width=\"1\"/>",
@@ -521,15 +582,15 @@ pub fn line_chart_ex(
 
     // Uncertainty bands first (behind everything).
     if show_bands {
-        for w in &wins {
+        for (w, scale) in wins.iter().zip(&scales) {
             if w.up.len() >= 2 && w.lo.len() >= 2 {
-                let d = band_path(&w.up, &w.lo, &geom);
+                let d = band_path(&w.up, &w.lo, xstep, scale);
                 if !d.is_empty() {
                     svg.push_str(&format!(
                         "<path d=\"{d}\" fill=\"var(--viz-uncertainty-fill)\" stroke=\"none\"/>"
                     ));
-                    let upper_path = path_from(&w.up, &geom);
-                    let lower_path = path_from(&w.lo, &geom);
+                    let upper_path = path_from(&w.up, xstep, scale);
+                    let lower_path = path_from(&w.lo, xstep, scale);
                     svg.push_str(&format!(
                         "<path d=\"{upper_path}\" fill=\"none\" \
                          stroke=\"var(--viz-uncertainty-line)\" stroke-width=\"1.25\"/>"
@@ -553,9 +614,9 @@ pub fn line_chart_ex(
     }
 
     // Lines (history solid, forecast dashed — same color each).
-    for w in &wins {
+    for (w, scale) in wins.iter().zip(&scales) {
         if !w.hist.is_empty() {
-            let d = path_from(&w.hist, &geom);
+            let d = path_from(&w.hist, xstep, scale);
             svg.push_str(&format!(
                 "<path d=\"{d}\" fill=\"none\" stroke=\"{}\" stroke-width=\"2\" \
                  stroke-linecap=\"round\" stroke-linejoin=\"round\"/>",
@@ -563,7 +624,7 @@ pub fn line_chart_ex(
             ));
         }
         if !w.fc.is_empty() {
-            let d = path_from(&w.fc, &geom);
+            let d = path_from(&w.fc, xstep, scale);
             svg.push_str(&format!(
                 "<path d=\"{d}\" fill=\"none\" stroke=\"{}\" \
                  stroke-width=\"2.5\" stroke-dasharray=\"7 3\" \
@@ -574,8 +635,11 @@ pub fn line_chart_ex(
     }
 
     // Detected-feature markers (on top of the lines).
+    // Each glyph follows its own series' scale (matters in Independent mode).
     for (si, marks) in markers.iter().enumerate() {
-        let _ = si;
+        let Some(scale) = scales.get(si) else {
+            continue;
+        };
         for m in marks {
             if !enabled.get(m.kind) || !m.value.is_finite() {
                 continue;
@@ -584,7 +648,7 @@ pub fn line_chart_ex(
                 continue;
             }
             let x = PAD_L + (m.idx - a) as f64 * xstep;
-            let y = geom.y_of(m.value);
+            let y = scale.y_of(m.value);
             svg.push_str(&marker_shape(m.kind, x, y));
         }
     }
@@ -618,6 +682,7 @@ mod tests {
             &[],
             FeatureKindSet::none(),
             Granularity::Day,
+            YScaleMode::Linear,
         )
     }
 
@@ -686,6 +751,7 @@ mod tests {
             &[],
             FeatureKindSet::none(),
             Granularity::Month,
+            YScaleMode::Linear,
         );
         assert!(out.svg.contains("Jan '24"));
     }
@@ -709,6 +775,7 @@ mod tests {
             &[],
             FeatureKindSet::none(),
             Granularity::Day,
+            YScaleMode::Linear,
         );
         assert_eq!(out.geom.base_idx, 2);
         assert_eq!(out.geom.n_local, 3);
@@ -732,6 +799,7 @@ mod tests {
             &[],
             FeatureKindSet::none(),
             Granularity::Day,
+            YScaleMode::Linear,
         );
         assert!(out.svg.contains("fill=\"var(--viz-uncertainty-fill)\""));
         assert_eq!(
@@ -767,8 +835,131 @@ mod tests {
             &marks,
             en,
             Granularity::Day,
+            YScaleMode::Linear,
         );
         assert!(out.svg.contains("<rect")); // anomaly square shown
         assert!(!out.svg.contains("<circle")); // holiday circle hidden
+    }
+
+    fn chart_with_mode(
+        series: &[ChartSeries<'_>],
+        markers: &[Vec<FeatureMarker>],
+        mode: YScaleMode,
+    ) -> ChartOutput {
+        line_chart_ex(
+            series,
+            &[],
+            &[],
+            None,
+            false,
+            markers,
+            FeatureKindSet::all(),
+            Granularity::Day,
+            mode,
+        )
+    }
+
+    /// (min, max) viewBox y over every coordinate of the line paths in `svg`
+    /// stroked with `color`.
+    fn path_y_extent(svg: &str, color: &str) -> (f64, f64) {
+        let mut lo = f64::INFINITY;
+        let mut hi = f64::NEG_INFINITY;
+        for chunk in svg.split("<path d=\"").skip(1) {
+            let (d, rest) = chunk.split_once('"').unwrap();
+            if !rest.contains(&format!("stroke=\"{color}\"")) {
+                continue;
+            }
+            for cmd in d.split(['M', 'L']).map(str::trim).filter(|c| !c.is_empty()) {
+                let y: f64 = cmd.split_whitespace().nth(1).unwrap().parse().unwrap();
+                lo = lo.min(y);
+                hi = hi.max(y);
+            }
+        }
+        (lo, hi)
+    }
+
+    #[test]
+    fn independent_mode_stretches_each_series_to_full_height() {
+        let big = s(&[1e9, 2e9, 1.5e9], &[]);
+        let mut small = s(&[100.0, 300.0, 200.0], &[]);
+        small.color_idx = 1;
+        let out = chart_with_mode(&[big, small], &[], YScaleMode::Independent);
+        let top = PAD_T + EDGE_CLEARANCE_PX;
+        let bottom = H - PAD_B - EDGE_CLEARANCE_PX;
+        for color in ["var(--viz-s0)", "var(--viz-s1)"] {
+            let (lo, hi) = path_y_extent(&out.svg, color);
+            assert!(
+                (lo - top).abs() < 0.1 && (hi - bottom).abs() < 0.1,
+                "{color}: {lo}..{hi}"
+            );
+        }
+        assert!(out.svg.contains(">high</text>"));
+        assert!(out.svg.contains(">low</text>"));
+    }
+
+    #[test]
+    fn independent_with_one_series_matches_linear() {
+        let a = [s(&[1.0, 5.0, 3.0], &[])];
+        let ind = chart_with_mode(&a, &[], YScaleMode::Independent);
+        let lin = chart_with_mode(&a, &[], YScaleMode::Linear);
+        assert_eq!(ind.svg, lin.svg);
+    }
+
+    #[test]
+    fn log_mode_with_zero_still_draws_path_and_markers() {
+        let marks = vec![vec![FeatureMarker {
+            idx: 0,
+            kind: FeatureKind::Anomaly,
+            value: 0.0,
+        }]];
+        let out = chart_with_mode(&[s(&[0.0, 10.0, 1e6], &[])], &marks, YScaleMode::Log);
+        assert!(out.svg.contains(" M"));
+        assert!(out.svg.contains("<rect"));
+        assert!(!out.svg.contains("NaN") && !out.svg.contains("inf"));
+        assert!(out.svg.contains(">1M</text>"));
+    }
+
+    #[test]
+    fn marker_follows_its_own_series_in_independent_mode() {
+        let big = s(&[1e9, 2e9], &[]);
+        let mut small = s(&[100.0, 300.0], &[]);
+        small.color_idx = 1;
+        let marks = vec![
+            vec![],
+            vec![FeatureMarker {
+                idx: 1,
+                kind: FeatureKind::Anomaly,
+                value: 300.0,
+            }],
+        ];
+        let out = chart_with_mode(&[big, small], &marks, YScaleMode::Independent);
+        // The small series' max sits at the top of its range: the anomaly square
+        // is centred there (y = top - r), not on the bottom row.
+        let top = PAD_T + EDGE_CLEARANCE_PX;
+        assert!(
+            out.svg.contains(&format!("y=\"{:.1}\"", top - 4.0)),
+            "{}",
+            out.svg
+        );
+    }
+
+    #[test]
+    fn linear_mode_rounds_axis_and_clears_the_peak() {
+        let out = chart_with_mode(&[s(&[0.0, 50.0, 100.0], &[])], &[], YScaleMode::Linear);
+        assert!(out.svg.contains(">120</text>"), "{}", out.svg);
+        assert!(out.svg.contains(">0</text>"));
+        let (peak_y, _) = path_y_extent(&out.svg, "var(--viz-s0)");
+        assert!(peak_y >= PAD_T + 4.0, "peak at {peak_y}");
+    }
+
+    #[test]
+    fn multi_year_daily_window_labels_carry_the_year() {
+        let dates: Vec<String> = ["2017-01-01", "2019-06-01", "2022-03-01", "2024-11-08"]
+            .iter()
+            .map(|d| d.to_string())
+            .collect();
+        let out = plain(&[s(&[1.0, 2.0, 3.0, 4.0], &[])], &dates, &[]);
+        assert!(out.svg.contains(">1 Jan '17</text>"), "{}", out.svg);
+        assert!(out.svg.contains(">8 Nov '24</text>"));
     }
 }

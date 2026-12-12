@@ -637,6 +637,23 @@ body {
 .md-toggle-chip.active .md-toggle-chip-mark::after { transform: translateX(12px); }
 .md-toggle-chip:disabled { opacity: .45; cursor: default; }
 
+/* Segmented pill (e.g. Linear / Log / Independent y-scale) */
+.md-segmented {
+  display: inline-flex; border-radius: 999px; overflow: hidden;
+  border: 1.5px solid var(--md-outline-variant);
+}
+.md-segmented-item {
+  padding: 6px 14px; border: none; background: transparent;
+  color: var(--md-on-surface-variant); font: inherit; font-size: 0.85rem; cursor: pointer;
+  transition: background .15s, color .15s, box-shadow .15s;
+}
+.md-segmented-item + .md-segmented-item { border-left: 1.5px solid var(--md-outline-variant); }
+.md-segmented-item.active {
+  background: var(--md-surface-container-high); color: var(--md-on-surface);
+  box-shadow: inset 0 0 0 1.5px var(--md-primary);
+}
+.md-segmented-item:disabled { opacity: .45; cursor: default; }
+
 .md-chart-controls {
   display: flex; flex-wrap: wrap; align-items: center;
   gap: 12px; margin-bottom: 10px;
