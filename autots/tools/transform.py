@@ -3000,8 +3000,9 @@ class CointegrationTransformer(EmptyTransformer):
                 if U is None:
                     return None
 
-                # Transform back to original space
-                components = np.linalg.solve(L1, U.T).T
+                # Whitened lag space z = L1^-1 x, so original-space weights are
+                # L1^-T u; was solve(L1, U.T), a shape error that failed every CCA fit
+                components = np.linalg.solve(L1.T, U).T
 
             except np.linalg.LinAlgError:
                 # Fallback to regularized pseudoinverse
@@ -3175,9 +3176,9 @@ class CointegrationTransformer(EmptyTransformer):
         """
         try:
             if self.failed_fit or self.components_ is None:
-                # Return a dummy transformation to avoid breaking the pipeline
-                n_cols = min(df.shape[1], self.max_components)
-                return df.iloc[:, :n_cols].copy()
+                # identity, matching inverse_transform: truncating columns here made
+                # the pipeline return fewer series than requested
+                return df.copy()
 
             # Center the data
             X_centered = df.values - self.mean_
@@ -3191,9 +3192,9 @@ class CointegrationTransformer(EmptyTransformer):
             return pd.DataFrame(transformed, index=df.index, columns=col_names)
 
         except Exception as e:
-            # Graceful fallback
-            n_cols = min(df.shape[1], self.max_components)
-            return df.iloc[:, :n_cols].copy()
+            # identity on failure, so the series count is preserved end to end
+            self.failed_fit = True
+            return df.copy()
 
     def inverse_transform(self, df, trans_method: str = "forecast"):
         """Inverse transform from cointegration space back to original space.

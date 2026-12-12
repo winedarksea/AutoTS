@@ -510,3 +510,133 @@ class TestAllNaNMetricIsNotBest(unittest.TestCase):
         )
         score = generate_score(results, {"custom_weighting": 1}, 0.9)
         self.assertGreater(score.iloc[0], score.iloc[1])
+
+
+class TestSmapeBothZero(unittest.TestCase):
+    """actual == forecast == 0 is zero error, not 0/0 = NaN."""
+
+    def test_perfect_forecast_with_zero_actual_scores_zero(self):
+        from autots.evaluator.metrics import smape
+
+        actual = np.array([[0.0], [1.0], [2.0]])
+        smape_value = smape(actual, actual.copy(), np.zeros_like(actual), nan_flag=False)
+        self.assertEqual(smape_value[0], 0.0)
+        # NaN actuals still propagate when nan handling is on
+        actual_nan = np.array([[0.0], [np.nan], [2.0]])
+        forecast = np.array([[0.0], [1.0], [3.0]])
+        smape_nan = smape(
+            actual_nan, forecast, np.abs(actual_nan - forecast), nan_flag=True
+        )
+        self.assertAlmostEqual(smape_nan[0], 200 * (1 / 5) / 2)
+
+    def test_perfect_forecast_beats_biased_with_default_weights(self):
+        from autots.evaluator.auto_model import generate_score
+
+        weighting = {
+            'smape_weighting': 5,
+            'mae_weighting': 2,
+            'rmse_weighting': 2,
+            'made_weighting': 0.05,
+            'spl_weighting': 3,
+            'contour_weighting': 0.01,
+            'runtime_weighting': 0.01,
+            'oda_weighting': 0.001,
+            'wasserstein_weighting': 0.01,
+        }
+        index = pd.date_range("2024-01-01", periods=3, freq="D")
+        actual = pd.DataFrame({"a": [0.0, 1.0, 2.0]}, index=index)
+        df_train = pd.DataFrame({"a": [0.0, 1.0, 2.0, 0.0, 1.0, 2.0]})
+        rows = []
+        for model_id, shift in (("perfect", 0.0), ("biased", 1.0)):
+            prediction = PredictionObject(
+                forecast=actual + shift,
+                upper_forecast=actual + shift + 1,
+                lower_forecast=actual + shift - 1,
+                prediction_interval=0.9,
+            )
+            prediction.evaluate(actual, df_train=df_train)
+            row = {
+                f"{name}_weighted": value
+                for name, value in prediction.avg_metrics_weighted.items()
+            }
+            row.update(
+                {"ID": model_id, "TotalRuntimeSeconds": 1.0, "smape": row["smape_weighted"]}
+            )
+            rows.append(row)
+        score = generate_score(pd.DataFrame(rows), weighting, 0.9)
+        self.assertTrue(np.isfinite(score).all())
+        self.assertLess(score.iloc[0], score.iloc[1])
+
+
+class TestGenerateScoreReferenceScale(unittest.TestCase):
+    """Invalid custom-metric penalties must not set the runtime reference scale."""
+
+    def test_invalid_models_do_not_reorder_valid_ones(self):
+        from autots.evaluator.auto_model import generate_score
+
+        weighting = {"custom_weighting": 1, "runtime_weighting": 0.01}
+        valid = pd.DataFrame(
+            {
+                "ID": ["A", "B"],
+                "TotalRuntimeSeconds": [30.0, 1.0],
+                "smape": [10.0, 10.0],
+                "smape_weighted": [10.0, 10.0],
+                "custom_weighted": [1.0, 1.1],
+            }
+        )
+        invalid = pd.DataFrame(
+            {
+                "ID": ["X", "Y"],
+                "TotalRuntimeSeconds": [5.0, 5.0],
+                "smape": [10.0, 10.0],
+                "smape_weighted": [10.0, 10.0],
+                "custom_weighted": [np.nan, np.inf],
+            }
+        )
+        alone = generate_score(valid, weighting, 0.9)
+        mixed = generate_score(pd.concat([valid, invalid], ignore_index=True), weighting, 0.9)
+        np.testing.assert_allclose(mixed.iloc[:2].to_numpy(), alone.to_numpy())
+        self.assertLess(mixed.iloc[0], mixed.iloc[1])
+        self.assertTrue((mixed.iloc[2:] > mixed.iloc[:2].max()).all())
+
+
+class TestGenerateScoreDegenerateMetrics(unittest.TestCase):
+    """All-zero or all-missing weighted metrics must not poison the score."""
+
+    def _results(self, mae_values):
+        return pd.DataFrame(
+            {
+                "ID": ["A", "B"],
+                "TotalRuntimeSeconds": [1.0, 1.0],
+                # smape disagrees with custom so a silent smape fallback is visible
+                "smape": [5.0, 1.0],
+                "smape_weighted": [5.0, 1.0],
+                "mae_weighted": mae_values,
+                "custom_weighted": [1.0, 2.0],
+            }
+        )
+
+    def test_all_zero_and_all_missing_mae_do_not_fall_back_to_smape(self):
+        from autots.evaluator.auto_model import generate_score
+
+        weighting = {"mae_weighting": 1, "custom_weighting": 1, "smape_weighting": 0}
+        for mae_values in ([0.0, 0.0], [np.nan, np.nan]):
+            score = generate_score(self._results(mae_values), weighting, 0.9)
+            self.assertTrue(np.isfinite(score).all(), mae_values)
+            self.assertLess(score.iloc[0], score.iloc[1], mae_values)
+
+    def test_partially_missing_metric_marks_only_that_model(self):
+        from autots.evaluator.auto_model import generate_score
+
+        weighting = {"mae_weighting": 1, "smape_weighting": 1}
+        score = generate_score(self._results([np.nan, 1.0]), weighting, 0.9)
+        self.assertTrue(np.isnan(score.iloc[0]))
+        self.assertTrue(np.isfinite(score.iloc[1]))
+
+    def test_scaled_metric_is_unchanged_for_ordinary_values(self):
+        from autots.evaluator.auto_model import _scale_minimizing_metric
+
+        scaled = _scale_minimizing_metric(
+            pd.Series([2.0, 4.0, 0.0]), pd.Series([2.0, 4.0, 0.0])
+        )
+        np.testing.assert_allclose(scaled.to_numpy(), [1.0, 2.0, 0.0])

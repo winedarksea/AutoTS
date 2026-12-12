@@ -1352,6 +1352,7 @@ def model_forecast(
     model_count: int = 0,
     force_gc: bool = False,
     internal_validation: bool = False,
+    component_forecast_cache: dict = None,
     **kwargs,
 ):
     """Takes numeric data, returns numeric forecasts.
@@ -1385,6 +1386,8 @@ def model_forecast(
         current_model_file (str): file path to write to disk of current model params (for debugging if computer crashes). .json is appended
         force_gc (bool): if True, run gc.collect() after each model
         internal_validation: niche flag to tell that it is running inside a template model search
+        component_forecast_cache (dict): internal, shared by nested ensembles so a member
+            repeated across sub-ensembles is fitted once per call
     Returns:
         PredictionObject (autots.PredictionObject): Prediction from AutoTS model object
     """
@@ -1442,6 +1445,11 @@ def model_forecast(
             all_series = None
         total_ens = ens_template.shape[0]
         component_status = {}
+        # Why: simple ensembles can nest BestN ensembles that share members; without
+        # this one slow member was refitted per sub-ensemble (GIFT bitbrains_rnd/5T:
+        # one 340 s motif fitted 5x per window, a 9 h forecast)
+        if component_forecast_cache is None:
+            component_forecast_cache = {}
         for index, row in ens_template.iterrows():
             # recursive recursion!
             try:
@@ -1452,32 +1460,39 @@ def model_forecast(
                 if verbose >= 2:
                     p = f"Ensemble {model_param_dict['model_name']} component {index} of {total_ens} {row['Model']} started"
                     print(p)
-                df_forecast = model_forecast(
-                    model_name=row['Model'],
-                    model_param_dict=row['ModelParameters'],
-                    model_transform_dict=row['TransformationParameters'],
-                    df_train=df_train,
-                    forecast_length=forecast_length,
-                    frequency=frequency,
-                    prediction_interval=prediction_interval,
-                    no_negatives=no_negatives,
-                    constraint=constraint,
-                    future_regressor_train=future_regressor_train,
-                    future_regressor_forecast=future_regressor_forecast,
-                    holiday_country=holiday_country,
-                    startTimeStamps=startTimeStamps,
-                    grouping_ids=grouping_ids,
-                    fail_on_forecast_nan=fail_on_forecast_nan,
-                    random_seed=random_seed,
-                    verbose=verbose,
-                    n_jobs=n_jobs,
-                    template_cols=template_cols,
-                    horizontal_subset=horizontal_subset,
-                    current_model_file=current_model_file,
-                    model_count=model_count,
-                    force_gc=force_gc,
-                    internal_validation=False,  # allow sub ensembles to have postprocessing
-                )
+                cache_key = row['ID'] if horizontal_subset is None else None
+                if cache_key is not None and cache_key in component_forecast_cache:
+                    df_forecast = component_forecast_cache[cache_key]
+                else:
+                    df_forecast = model_forecast(
+                        model_name=row['Model'],
+                        model_param_dict=row['ModelParameters'],
+                        model_transform_dict=row['TransformationParameters'],
+                        df_train=df_train,
+                        forecast_length=forecast_length,
+                        frequency=frequency,
+                        prediction_interval=prediction_interval,
+                        no_negatives=no_negatives,
+                        constraint=constraint,
+                        future_regressor_train=future_regressor_train,
+                        future_regressor_forecast=future_regressor_forecast,
+                        holiday_country=holiday_country,
+                        startTimeStamps=startTimeStamps,
+                        grouping_ids=grouping_ids,
+                        fail_on_forecast_nan=fail_on_forecast_nan,
+                        random_seed=random_seed,
+                        verbose=verbose,
+                        n_jobs=n_jobs,
+                        template_cols=template_cols,
+                        horizontal_subset=horizontal_subset,
+                        current_model_file=current_model_file,
+                        model_count=model_count,
+                        force_gc=force_gc,
+                        internal_validation=False,  # allow sub ensembles to have postprocessing
+                        component_forecast_cache=component_forecast_cache,
+                    )
+                    if cache_key is not None:
+                        component_forecast_cache[cache_key] = df_forecast
                 # combiners look components up by template ID, so key by it rather than
                 # re-hashing returned params (which drift if anything mutates them)
                 model_id = row['ID']
@@ -3094,6 +3109,45 @@ def NewGeneticTemplate(
             )
 
 
+def _drop_unscorable_validation_rows(model_results, metric_weighting, groupby_cols):
+    """Keep only rows whose every weighted metric is finite, one row per model per round.
+
+    Why: averaging with NaN skipped let a model that failed (non-finite metric,
+    no exception) in one round keep the mean of its other rounds, and summing
+    'Runs' over duplicated rows could hide a missing round, so selection
+    treated it as fully validated.
+    """
+    weighted_cols = [
+        key.replace('_weighting', '_weighted')
+        for key, weight in metric_weighting.items()
+        if key.endswith('_weighting') and key != 'runtime_weighting' and weight != 0
+    ]
+    weighted_cols = [col for col in weighted_cols if col in model_results.columns]
+    if weighted_cols:
+        metric_values = model_results[weighted_cols].apply(
+            pd.to_numeric, errors='coerce'
+        )
+        scorable = np.isfinite(metric_values.to_numpy(dtype=float)).all(axis=1)
+        if 'ValidationRound' in model_results.columns:
+            rounds_present = set(model_results['ValidationRound'].dropna().unique())
+            rounds_scorable = set(
+                model_results.loc[scorable, 'ValidationRound'].dropna().unique()
+            )
+            unscorable_rounds = sorted(rounds_present - rounds_scorable)
+            if unscorable_rounds:
+                print(
+                    f"validation rounds {unscorable_rounds} have no model with finite "
+                    f"{weighted_cols}; dropped for all models"
+                )
+        model_results = model_results[scorable]
+    if 'ValidationRound' in model_results.columns:
+        model_results = model_results.drop_duplicates(
+            subset=list(groupby_cols) + ['ValidationRound'], keep='first'
+        ).copy()
+        model_results['Runs'] = 1
+    return model_results
+
+
 def validation_aggregation(
     validation_results,
     df_train=None,
@@ -3104,8 +3158,15 @@ def validation_aggregation(
         'TransformationParameters',
         'Ensemble',
     ],
+    metric_weighting=None,
 ):
-    """Aggregate a TemplateEvalObject."""
+    """Aggregate a TemplateEvalObject.
+
+    Args:
+        metric_weighting (dict): if given, a model counts a validation round only
+            when every metric with nonzero weight is finite there, and 'Runs'
+            becomes the number of distinct rounds counted.
+    """
     col_aggs = {
         'Runs': 'sum',
         'smape': 'mean',
@@ -3173,6 +3234,10 @@ def validation_aggregation(
     validation_results.model_results = validation_results.model_results[
         pd.isnull(validation_results.model_results['Exceptions'])
     ]
+    if metric_weighting is not None:
+        validation_results.model_results = _drop_unscorable_validation_rows(
+            validation_results.model_results, metric_weighting, groupby_cols
+        )
     validation_results.model_results = validation_results.model_results.replace(
         [np.inf, -np.inf], np.nan
     )
@@ -3230,6 +3295,32 @@ all_valid_weightings = [
     'dwd_weighting',
     'matse_weighting',
 ]
+
+
+def _scale_minimizing_metric(model_values, divisor_values, scaler_reduction='min'):
+    """Divide a smaller-is-better metric by its best nonzero value (1.0 = best model).
+
+    Edge cases are explicit because NaN * weight poisons every model's score:
+    all zero (every model perfect) has no nonzero best, so the scaler is 1 and all
+    tie at 0; all missing means the metric cannot rank anyone, so it contributes 0.
+    NaN for only some models stays NaN, marking those models unscorable.
+    The scaler comes from divisor_values (fully validated models) when possible.
+    """
+    model_values = pd.to_numeric(model_values, errors='coerce')
+    if model_values.isna().all():
+        return pd.Series(0.0, index=model_values.index)
+    scaler = np.nan
+    for candidate_values in (
+        pd.to_numeric(divisor_values, errors='coerce'),
+        model_values,
+    ):
+        nonzero = candidate_values[(candidate_values != 0) & candidate_values.notna()]
+        scaler = nonzero.mean() if scaler_reduction == 'mean' else nonzero.min()
+        if np.isfinite(scaler) and scaler > 0:
+            break
+    if not np.isfinite(scaler) or scaler <= 0:
+        scaler = 1.0
+    return model_values / scaler
 
 
 def generate_score(
@@ -3311,154 +3402,64 @@ def generate_score(
         # model_results = model_results.fillna(value=model_results.max(axis=0))
 
         # where smaller is better, are always >=0, beware divide by zero
-        smape_scaler = divisor_results['smape_weighted'][
-            divisor_results['smape_weighted'] != 0
-        ].min()
-        smape_score = model_results['smape_weighted'] / smape_scaler
-        # a zero-weight metric must not touch the score: smape is NaN when every
-        # model scores 0 (all-zero windows, e.g. solar at night) and NaN * 0 = NaN
+        # smape is scaled even at zero weight: it is the last-resort fallback score
+        smape_score = _scale_minimizing_metric(
+            model_results['smape_weighted'], divisor_results['smape_weighted']
+        )
         if smape_weighting != 0:
             overall_score = smape_score * smape_weighting
         else:
+            # NaN * 0 = NaN, so a zero weight must skip the term entirely
             overall_score = pd.Series(0.0, index=model_results.index)
         score_dict['smape'] = overall_score.copy()
-        if mae_weighting != 0:
-            mae_scaler = divisor_results['mae_weighted'][
-                divisor_results['mae_weighted'] != 0
-            ].min()
-            mae_score = model_results['mae_weighted'] / mae_scaler
-            score_dict['mae'] = mae_score * mae_weighting
-            overall_score = overall_score + (mae_score * mae_weighting)
-        if rmse_weighting != 0:
-            rmse_scaler = divisor_results['rmse_weighted'][
-                divisor_results['rmse_weighted'] != 0
-            ].min()
-            rmse_score = model_results['rmse_weighted'] / rmse_scaler
-            score_dict['rmse'] = rmse_score * rmse_weighting
-            overall_score = overall_score + (rmse_score * rmse_weighting)
-        if made_weighting != 0:
-            made_scaler = divisor_results['made_weighted'][
-                divisor_results['made_weighted'] != 0
-            ].min()
-            made_score = model_results['made_weighted'] / made_scaler
-            score_dict['made'] = made_score * made_weighting
-            # fillna, but only if all are nan (forecast_length = 1)
-            if pd.isnull(made_score.max()):
-                made_score = made_score.fillna(100)
-            overall_score = overall_score + (made_score * made_weighting)
-        if mage_weighting != 0:
-            mage_scaler = divisor_results['mage_weighted'][
-                divisor_results['mage_weighted'] != 0
-            ].min()
-            mage_score = model_results['mage_weighted'] / mage_scaler
-            score_dict['mage'] = mage_score * mage_weighting
-            overall_score = overall_score + (mage_score * mage_weighting)
-        if custom_weighting != 0:
-            custom_values = model_results['custom_weighted'].copy()
-            # Replace NaN and infinite values with a large penalty (bad performance)
-            custom_values = custom_values.replace([np.inf, -np.inf, np.nan], 1e10)
-            min_val = custom_values.min()
-            custom_score = custom_values - min_val + 1.0
-
-            score_dict['custom'] = custom_score * custom_weighting
-            overall_score = overall_score + (custom_score * custom_weighting)
-        if mle_weighting != 0:
-            mle_scaler = divisor_results['mle_weighted'][
-                divisor_results['mle_weighted'] != 0
-            ].min()
-            mle_score = (
-                model_results['mle_weighted'] / mle_scaler / 10
-            )  # / 10 due to imbalance often with this
-            score_dict['mle'] = mle_score * mle_weighting
-            overall_score = overall_score + (mle_score * mle_weighting)
-        if imle_weighting != 0:
-            imle_scaler = divisor_results['imle_weighted'][
-                divisor_results['imle_weighted'] != 0
-            ].min()
-            imle_score = (
-                model_results['imle_weighted'] / imle_scaler / 10
-            )  # / 10 due to imbalance often with this
-            score_dict['imle'] = imle_score * imle_weighting
-            overall_score = overall_score + (imle_score * imle_weighting)
-        if maxe_weighting != 0:
-            maxe_scaler = divisor_results['maxe_weighted'][
-                divisor_results['maxe_weighted'] != 0
-            ].min()
-            maxe_score = model_results['maxe_weighted'] / maxe_scaler
-            score_dict['maxe'] = maxe_score * maxe_weighting
-            overall_score = overall_score + (maxe_score * maxe_weighting)
-        if mqae_weighting != 0:
-            mqae_scaler = divisor_results['mqae_weighted'][
-                divisor_results['mqae_weighted'] != 0
-            ].min()
-            mqae_score = model_results['mqae_weighted'] / mqae_scaler
-            score_dict['mqae'] = mqae_score * mqae_weighting
-            overall_score = overall_score + (mqae_score * mqae_weighting)
-        if dwae_weighting != 0:
-            dwae_scaler = divisor_results['dwae_weighted'][
-                divisor_results['dwae_weighted'] != 0
-            ].min()
-            dwae_score = model_results['dwae_weighted'] / dwae_scaler
-            score_dict['dwae'] = dwae_score * dwae_weighting
-            overall_score = overall_score + (dwae_score * dwae_weighting)
-        if ewmae_weighting != 0:
-            ewmae_scaler = divisor_results['ewmae_weighted'][
-                divisor_results['ewmae_weighted'] != 0
-            ].min()
-            ewmae_score = model_results['ewmae_weighted'] / ewmae_scaler
-            score_dict['ewmae'] = ewmae_score * ewmae_weighting
-            overall_score = overall_score + (ewmae_score * ewmae_weighting)
-        if uwmse_weighting != 0:
-            uwmse_scaler = divisor_results['uwmse_weighted'][
-                divisor_results['uwmse_weighted'] != 0
-            ].min()
-            uwmse_score = model_results['uwmse_weighted'] / uwmse_scaler
-            score_dict['uwmse'] = uwmse_score * uwmse_weighting
-            overall_score = overall_score + (uwmse_score * uwmse_weighting)
-        if mate_weighting != 0:
-            mate_scaler = divisor_results['mate_weighted'][
-                divisor_results['mate_weighted'] != 0
-            ].min()
-            mate_score = model_results['mate_weighted'] / mate_scaler
-            score_dict['mate'] = mate_score * mate_weighting
-            overall_score = overall_score + (mate_score * mate_weighting)
-        if wasserstein_weighting != 0:
-            wasserstein_scaler = divisor_results['wasserstein_weighted'][
-                divisor_results['wasserstein_weighted'] != 0
-            ].min()
-            wasserstein_score = (
-                model_results['wasserstein_weighted'] / wasserstein_scaler
-            )
-            score_dict['wasserstein'] = wasserstein_score * wasserstein_weighting
-            overall_score = overall_score + (wasserstein_score * wasserstein_weighting)
-        if dwd_weighting != 0:
-            dwd_scaler = divisor_results['dwd_weighted'][
-                divisor_results['dwd_weighted'] != 0
-            ].min()
-            dwd_score = model_results['dwd_weighted'] / dwd_scaler
-            score_dict['dwd'] = dwd_score * dwd_weighting
-            overall_score = overall_score + (dwd_score * dwd_weighting)
-        if matse_weighting != 0:
-            matse_scaler = divisor_results['matse_weighted'][
-                divisor_results['matse_weighted'] != 0
-            ].min()
-            matse_score = model_results['matse_weighted'] / matse_scaler
-            score_dict['matse'] = matse_score * matse_weighting
-            overall_score = overall_score + (matse_score * matse_weighting)
-        if smoothness_weighting != 0:
-            smoothness_scaler = divisor_results['smoothness_weighted'][
-                divisor_results['smoothness_weighted'] != 0
-            ].mean()
-            smoothness_score = model_results['smoothness_weighted'] / smoothness_scaler
-            score_dict['smoothness'] = smoothness_score * smoothness_weighting
-            overall_score = overall_score + (smoothness_score * smoothness_weighting)
-        if spl_weighting != 0:
-            spl_scaler = divisor_results['spl_weighted'][
-                divisor_results['spl_weighted'] != 0
-            ].min()
-            spl_score = model_results['spl_weighted'] / spl_scaler
-            score_dict['spl'] = spl_score * spl_weighting
-            overall_score = overall_score + (spl_score * spl_weighting)
+        # rows whose custom metric was invalid carry a 1e10 penalty; they must not
+        # set the reference scale that runtime and the 0-1 metrics are mapped onto
+        reference_rows = pd.Series(True, index=model_results.index)
+        for metric_name, weight, scaler_reduction, extra_divisor in (
+            ('mae', mae_weighting, 'min', 1),
+            ('rmse', rmse_weighting, 'min', 1),
+            ('made', made_weighting, 'min', 1),
+            ('mage', mage_weighting, 'min', 1),
+            ('custom', custom_weighting, None, 1),
+            # / 10 due to imbalance often with these
+            ('mle', mle_weighting, 'min', 10),
+            ('imle', imle_weighting, 'min', 10),
+            ('maxe', maxe_weighting, 'min', 1),
+            ('mqae', mqae_weighting, 'min', 1),
+            ('dwae', dwae_weighting, 'min', 1),
+            ('ewmae', ewmae_weighting, 'min', 1),
+            ('uwmse', uwmse_weighting, 'min', 1),
+            ('mate', mate_weighting, 'min', 1),
+            ('wasserstein', wasserstein_weighting, 'min', 1),
+            ('dwd', dwd_weighting, 'min', 1),
+            ('matse', matse_weighting, 'min', 1),
+            ('smoothness', smoothness_weighting, 'mean', 1),
+            ('spl', spl_weighting, 'min', 1),
+        ):
+            if weight == 0:
+                continue
+            if metric_name == 'custom':
+                # custom metrics are arbitrary scale (may be negative): offset, not ratio
+                custom_values = pd.to_numeric(
+                    model_results['custom_weighted'], errors='coerce'
+                )
+                custom_invalid = ~np.isfinite(custom_values)
+                custom_values = custom_values.where(~custom_invalid, 1e10)
+                metric_score = custom_values - custom_values.min() + 1.0
+                reference_rows = reference_rows & ~custom_invalid
+            else:
+                metric_score = (
+                    _scale_minimizing_metric(
+                        model_results[f'{metric_name}_weighted'],
+                        divisor_results[f'{metric_name}_weighted'],
+                        scaler_reduction=scaler_reduction,
+                    )
+                    / extra_divisor
+                )
+            score_dict[metric_name] = metric_score * weight
+            overall_score = overall_score + (metric_score * weight)
+        if not reference_rows.any():
+            reference_rows[:] = True
         # Runtime and the 0-1 metrics are put on the scale of the accuracy score.
         # Only the weighted accuracy terms may set that scale: an unweighted smape
         # with a near-zero best value scaled runtime into the hundreds, or to NaN.
@@ -3487,9 +3488,11 @@ def generate_score(
             )
         )
         if smape_weighting != 0:
-            smape_median = smape_score.median()
+            smape_median = smape_score[reference_rows].median()
         elif accuracy_weight_total > 0:
-            smape_median = (overall_score / accuracy_weight_total).median()
+            smape_median = (
+                overall_score[reference_rows] / accuracy_weight_total
+            ).median()
         else:
             smape_median = np.nan
         if not np.isfinite(smape_median) or smape_median <= 0:
@@ -3499,7 +3502,9 @@ def generate_score(
             runtime_scaler = runtime.min()  # [runtime != 0]
             runtime_score = runtime / runtime_scaler
             # this scales it into a similar range as SMAPE
-            runtime_score = runtime_score * (smape_median / runtime_score.median())
+            runtime_score = runtime_score * (
+                smape_median / runtime_score[reference_rows].median()
+            )
             score_dict['runtime'] = runtime_score * runtime_weighting
             overall_score = overall_score + (runtime_score * runtime_weighting)
         # these have values in the range 0 to 1
@@ -3517,9 +3522,11 @@ def generate_score(
             ) * smape_median
             score_dict['containment'] = containment_score * containment_weighting
             overall_score = overall_score + (containment_score * containment_weighting)
-        if overall_score.sum() == 0:
+        # all-zero is a legitimate tie (every model perfect); only a score with no
+        # finite value at all means the weighted metrics are broken
+        if not np.isfinite(overall_score.to_numpy(dtype=float)).any():
             print(
-                "something is seriously wrong with one of the input metrics, score is NaN or all 0"
+                "something is seriously wrong with one of the input metrics, score is NaN for every model"
             )
             overall_score = smape_score
 
@@ -3719,6 +3726,39 @@ def generate_score_per_series(
                 overall_score = mae_score
         else:
             overall_score = overall_score + (oda_score * oda_weighting)
+    per_series_weight_total = sum(
+        abs(weight)
+        for weight in (
+            mae_weighting,
+            rmse_weighting,
+            made_weighting,
+            spl_weighting,
+            contour_weighting,
+            mle_weighting,
+            imle_weighting,
+            maxe_weighting,
+            oda_weighting,
+            mqae_weighting,
+            dwae_weighting,
+            ewmae_weighting,
+            uwmse_weighting,
+            smoothness_weighting,
+            mate_weighting,
+            matse_weighting,
+            wasserstein_weighting,
+            dwd_weighting,
+        )
+    )
+    if per_series_weight_total == 0:
+        # Why: weightings with only aggregate terms (custom, smape, runtime) left
+        # every series score at zero, so per-series picks (genetic parents,
+        # ensemble candidates) were arbitrary. Scaled MAE plus SPL is a neutral
+        # point + interval ranking.
+        overall_score = mae_score
+        per_series_spl = results_object.per_series_spl
+        if per_series_spl is not None and not per_series_spl.empty:
+            spl_scaler = per_series_spl[per_series_spl != 0].min().fillna(1)
+            overall_score = overall_score + per_series_spl / spl_scaler
     # select only models run through all validations
     # run_count = temp.groupby(level=0).count().mean(axis=1)
     # models_to_use = run_count[run_count >= total_validations].index.tolist()

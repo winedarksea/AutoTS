@@ -130,7 +130,7 @@ class AutoTS(object):
             Possible confusion: num_validations is the number of validations to perform *after* the first eval segment, so totally eval/validations will be this + 1.
             Also "auto" and "max" aliases available. Max maxes out at 50.
         models_to_validate (int): top n models to pass through to cross validation. Or float in 0 to 1 as % of tried.
-            0.99 is forced to 100% validation. 1 evaluates just 1 model.
+            0.99 and 1.0 (float) validate all models. 1 (int) evaluates just 1 model.
             If horizontal or mosaic ensemble, then additional min per_series models above the number here are added to validation.
         max_per_model_class (int): of the models_to_validate what is the maximum to pass from any one model class/family.
         skip_slow_models_seconds (float): if not None, skip models from the initial round that took longer than this many seconds during validation. Does not apply to ensemble models. Defaults to None (no skipping). If too small a number is chosen, can cause an error in validation when all models are too slow.
@@ -1707,8 +1707,11 @@ class AutoTS(object):
                 subset=(['ID'] + self.template_cols)
             )
         )
-        # validation model count if float
-        if (self.models_to_validate < 1) and (self.models_to_validate > 0):
+        # a float up to 1.0 is a share of models (1.0 = all), an int is a count
+        is_share = isinstance(self.models_to_validate, (float, np.floating)) and (
+            0 < self.models_to_validate <= 1
+        )
+        if is_share:
             val_frac = self.models_to_validate
             val_frac = 1 if val_frac >= 0.99 else val_frac
             temp_len = self.initial_results.model_results.shape[0]
@@ -1806,7 +1809,9 @@ class AutoTS(object):
         )
         self.validation_results = copy.copy(self.initial_results)
         self.validation_results = validation_aggregation(
-            self.validation_results, df_train=self.df_wide_numeric
+            self.validation_results,
+            df_train=self.df_wide_numeric,
+            metric_weighting=self.metric_weighting,
         )
         return self
 
@@ -2617,8 +2622,15 @@ class AutoTS(object):
             export_template = self.initial_results.model_results[self.template_cols_id]
             export_template = export_template.drop_duplicates()
         elif models == 'best':
-            # skip to the answer if just n==1
-            if n == 1 and not include_results:
+            best_is_ensemble = bool(
+                (pd.to_numeric(self.best_model['Ensemble'], errors='coerce') > 0).any()
+            )
+            # skip to the answer if just n==1 (unless that would leak an ensemble)
+            if (
+                n == 1
+                and not include_results
+                and (include_ensemble or not best_is_ensemble)
+            ):
                 export_template = self.best_model
             else:
                 export_template = self.validation_results.model_results.copy()
@@ -2697,7 +2709,9 @@ class AutoTS(object):
                     export_template = pd.concat(
                         [export_template, extra_mods]
                     ).drop_duplicates()
-                if self.best_model_id not in export_template['ID'].unique().tolist():
+                if (include_ensemble or not best_is_ensemble) and (
+                    self.best_model_id not in export_template['ID'].unique().tolist()
+                ):
                     export_template = pd.concat(
                         [
                             self.validation_results.model_results[
@@ -3281,7 +3295,9 @@ class AutoTS(object):
 
             validation_results = copy.copy(self.expansion_results)
             validation_results = validation_aggregation(
-                validation_results, df_train=self.df_wide_numeric
+                validation_results,
+                df_train=self.df_wide_numeric,
+                metric_weighting=self.metric_weighting,
             )
 
             # only models in all runs successfully

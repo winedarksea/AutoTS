@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
 """SeasonalNaive's opt-in interval from its own seasonal errors."""
 import unittest
+import warnings
 
 import numpy as np
 import pandas as pd
 
-from autots.models.basics import SeasonalNaive
+from autots.models.basics import SeasonalNaive, seasonal_difference_margin
 
 
 def seasonal_frame(rows=24 * 40, noise=1.0, seed=0):
@@ -165,3 +166,89 @@ class TestSeasonalNaiveInterval(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestSeasonalNaiveSearchOffersResidualInterval(unittest.TestCase):
+    def test_get_new_params_offers_seasonal_residual_and_omits_default_key(self):
+        import random
+
+        random.seed(0)
+        draws = [SeasonalNaive().get_new_params() for _ in range(200)]
+        with_key = [d for d in draws if 'interval_method' in d]
+        self.assertTrue(with_key)
+        self.assertTrue(len(with_key) < len(draws))
+        self.assertTrue(
+            all(d['interval_method'] == 'seasonal_residual' for d in with_key)
+        )
+        # a drawn row constructs and round-trips its own params
+        model = SeasonalNaive(**with_key[0])
+        self.assertEqual(model.get_params()['interval_method'], 'seasonal_residual')
+
+
+class TestSeasonalResidualMarginGaps(unittest.TestCase):
+    def test_leading_nan_season_borrows_margin_from_smaller_season(self):
+        # k=2 has no differences (only 2 usable rows), so it must not collapse to 0
+        values = np.array([[np.nan], [np.nan], [1.0], [2.0], [3.0], [4.0]])
+        margin = seasonal_difference_margin(
+            values, lag=2, forecast_length=4, prediction_interval=0.9
+        )[:, 0]
+        self.assertTrue((margin > 0).all())
+        self.assertTrue((np.diff(margin) >= 0).all())
+        np.testing.assert_allclose(margin, [2.0, 2.0, 2.0, 2.0])
+
+    def test_all_nan_series_gets_zero_and_leaves_other_series_unchanged(self):
+        rng = np.random.default_rng(4)
+        series_a = rng.normal(0, 1, (60, 1))
+        with_empty = np.hstack([series_a, np.full((60, 1), np.nan)])
+        alone = seasonal_difference_margin(
+            series_a, lag=3, forecast_length=12, prediction_interval=0.8
+        )
+        together = seasonal_difference_margin(
+            with_empty, lag=3, forecast_length=12, prediction_interval=0.8
+        )
+        self.assertTrue(np.isfinite(alone).all())
+        self.assertTrue((alone > 0).all())
+        np.testing.assert_allclose(together[:, 0], alone[:, 0])
+        np.testing.assert_array_equal(together[:, 1], 0.0)
+
+    def test_single_row_history_gives_zero_margin_without_error(self):
+        margin = seasonal_difference_margin(
+            np.array([[5.0]]), lag=2, forecast_length=3, prediction_interval=0.9
+        )
+        np.testing.assert_array_equal(margin, np.zeros((3, 1)))
+
+    def test_single_row_history_predicts_finite_interval(self):
+        df = pd.DataFrame(
+            {"a": [3.0]},
+            index=pd.date_range("2024-01-01", periods=1, freq="h"),
+        )
+        prediction = (
+            SeasonalNaive(lag_1=2, interval_method="seasonal_residual")
+            .fit(df)
+            .predict(forecast_length=3)
+        )
+        self.assertTrue(np.isfinite(prediction.upper_forecast.to_numpy()).all())
+        self.assertTrue(np.isfinite(prediction.lower_forecast.to_numpy()).all())
+
+
+class TestNanColumnQuantilePaths(unittest.TestCase):
+    """Wide panels use the sort path, tall ones np.nanquantile; both must agree."""
+
+    def test_wide_and_tall_paths_match_reference(self):
+        from autots.models.basics import _nan_column_quantile
+
+        rng = np.random.default_rng(0)
+        for rows, cols in ((40, 30), (200, 20)):  # sort path, then nanquantile path
+            values = np.abs(rng.normal(size=(rows, cols)))
+            values[rng.random(values.shape) < 0.1] = np.nan
+            values[:, 0] = np.nan  # all-NaN column
+            values[1:, 1] = np.nan  # one finite value
+            values[0, 2] = np.inf  # infinities are ignored on both paths
+            reference_input = np.where(np.isfinite(values), values, np.nan)
+            for quantile in (0.1, 0.5, 0.9):
+                with self.subTest(rows=rows, quantile=quantile):
+                    result = _nan_column_quantile(values, quantile)
+                    with np.errstate(all="ignore"), warnings.catch_warnings():
+                        warnings.simplefilter("ignore", RuntimeWarning)
+                        expected = np.nanquantile(reference_input, quantile, axis=0)
+                    np.testing.assert_allclose(result, expected, equal_nan=True)

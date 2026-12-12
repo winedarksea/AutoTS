@@ -328,8 +328,16 @@ def medae(ae, nan_flag=True):
 def smape(actual, forecast, ae, nan_flag=True):
     """Accepting abs error already calculated"""
     # some versions you see * 100 then / () /2 instead of 200
-    inner = ae / (np.abs(forecast) + np.abs(actual))
-    inner[inner == np.inf] = 0
+    # actual == forecast == 0 is a perfect point: zero error, not 0/0 = NaN (which
+    # made a perfect forecast unscorable on zero-heavy series when nan_flag=False)
+    denominator = np.abs(forecast) + np.abs(actual)
+    inner = np.divide(
+        ae,
+        denominator,
+        out=np.zeros(np.shape(ae), dtype=float),
+        where=denominator != 0,
+    )
+    # NaN actuals still propagate: NaN != 0 is True, so those points divide to NaN
     if nan_flag:
         # handle fully nan actuals
         div = np.count_nonzero(~np.isnan(actual), axis=0).astype(float)

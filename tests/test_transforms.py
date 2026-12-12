@@ -307,10 +307,15 @@ class TestTransforms(unittest.TestCase):
             transformed_large
         )
 
-        # Check that columns are within expected range (depends on fit success/failure)
-        self.assertLessEqual(
-            transformed_large.shape[1], transformer_large.max_components
-        )
+        # reduced space when fitted, identity when the fit failed (NaN in load_daily);
+        # either way the inverse returns every series
+        if transformer_large.failed_fit:
+            self.assertEqual(transformed_large.shape, df.shape)
+        else:
+            self.assertLessEqual(
+                transformed_large.shape[1], transformer_large.max_components
+            )
+        self.assertEqual(inverse_transformed_large.shape, df.shape)
 
         # Test with insufficient data - should fail gracefully
         small_df = pd.DataFrame(
@@ -358,6 +363,36 @@ class TestTransforms(unittest.TestCase):
             self.assertIsInstance(reconstructed_method, pd.DataFrame)
             self.assertEqual(transformed_method.shape[0], simple_df.shape[0])
             self.assertEqual(reconstructed_method.shape[0], simple_df.shape[0])
+
+    def test_cointegration_transformer_preserves_series_count(self):
+        """CCA used to fail every fit (shape error) and the failed-fit transform
+        kept only max_components columns, so pipelines returned fewer series."""
+        from autots.tools.transform import CointegrationTransformer
+
+        rng = np.random.default_rng(0)
+        index = pd.date_range('2020-01-01', periods=300, freq='h')
+        common = rng.normal(size=(300, 1)).cumsum(axis=0)
+        df = pd.DataFrame(common + rng.normal(size=(300, 12)), index=index)
+        for method in ['cca', 'rrr']:
+            transformer = CointegrationTransformer(
+                n_components=None, max_components=20, method=method
+            )
+            transformed = transformer.fit_transform(df)
+            self.assertFalse(transformer.failed_fit, method)
+            restored = transformer.inverse_transform(transformed)
+            self.assertEqual(restored.shape, df.shape)
+            # full rank, so the round trip is exact
+            np.testing.assert_allclose(restored.to_numpy(), df.to_numpy(), atol=1e-8)
+        # reduced rank still returns every series
+        transformer = CointegrationTransformer(n_components=3, max_components=5)
+        restored = transformer.inverse_transform(transformer.fit_transform(df))
+        self.assertEqual(restored.shape, df.shape)
+        # a failed fit is an identity on both sides
+        transformer = CointegrationTransformer(min_periods=1000)
+        transformed = transformer.fit_transform(df)
+        self.assertTrue(transformer.failed_fit)
+        self.assertEqual(transformed.shape, df.shape)
+        self.assertEqual(transformer.inverse_transform(transformed).shape, df.shape)
 
     def test_historic_values_basic(self):
         """Test HistoricValues transformer basic functionality."""

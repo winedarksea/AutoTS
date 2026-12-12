@@ -419,11 +419,22 @@ class AverageValueNaive(ModelObject):
 
 
 def _nan_column_quantile(values, quantile):
-    """Per-column linear-interpolated quantile ignoring NaN, fully vectorized.
+    """Per-column linear-interpolated quantile ignoring non-finite values.
 
-    np.nanquantile loops over columns in Python, too slow for thousands of series.
-    All-NaN columns return NaN.
+    The full sort here beats np.nanquantile on wide panels (12x at 100 x 50000,
+    1.4x at 1000 x 1000, numpy 2.4) but loses once rows exceed ~2x the series
+    count (0.6x at 5000 x 1000), where nanquantile's partition wins, so tall
+    panels are handed to it. All-NaN columns return NaN. Zero rows return all
+    NaN explicitly, since take_along_axis cannot index an empty axis.
     """
+    if values.shape[0] == 0:
+        return np.full(values.shape[1], np.nan)
+    if values.shape[0] > 2 * values.shape[1]:
+        # inf masked so both paths ignore the same values
+        finite_values = np.where(np.isfinite(values), values, np.nan)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", category=RuntimeWarning)  # all-NaN column
+            return np.nanquantile(finite_values, quantile, axis=0)
     sorted_values = np.sort(values, axis=0)  # NaN sorts last
     finite_count = np.isfinite(values).sum(axis=0)
     position = quantile * np.maximum(finite_count - 1, 0)
@@ -445,12 +456,16 @@ def seasonal_difference_margin(
     distributed as y[t] - y[t - k * lag]. The central `prediction_interval` margin is the
     matching quantile of |y[t] - y[t - k * lag]|: on stationary data it stays flat, on
     trending or random-walk data it widens, without assuming either (z * sqrt(k) * std
-    over-covered at 95-99% for 80% asked on stationary seasonal series).
+    over-covered at 95-99% for 80% asked on stationary seasonal series). This is exact
+    for a single-lag 'lastvalue' forecast; for mean/median or lag_2 it is an approximation.
 
     A k is usable while at least one full season of differences remains; larger k reuse
     the largest usable one. Beyond `max_distinct_seasons` distinct k, the margin is
     computed on a geometric grid of k and interpolated (lag 1 with a long horizon).
-    Returns array (forecast_length, n_series); series without differences get 0.
+    A k with no usable differences for a series takes the nearest smaller k's margin
+    (forward fill), then the nearest larger k's for leading gaps; only a series with no
+    differences at any k gets 0.
+    Returns array (forecast_length, n_series).
     """
     rows = values.shape[0]
     lag = max(min(int(lag), rows - 1), 1)
@@ -473,7 +488,12 @@ def seasonal_difference_margin(
         grid_margins[position] = _nan_column_quantile(
             absolute_differences, prediction_interval
         )
-    grid_margins = np.nan_to_num(grid_margins, nan=0.0, posinf=0.0, neginf=0.0)
+    # infinities come from unbounded differences, treated as missing so they are filled too
+    grid_margins = np.where(np.isfinite(grid_margins), grid_margins, np.nan)
+    # column-wise fills: a missing k borrows from the nearest smaller k, then the larger one
+    grid_margins = (
+        pd.DataFrame(grid_margins).ffill(axis=0).bfill(axis=0).fillna(0.0).to_numpy()
+    )
     if len(grid) == len(distinct):
         lookup = np.searchsorted(grid, seasons_ahead)
         return grid_margins[lookup]
@@ -503,7 +523,8 @@ class SeasonalNaive(ModelObject):
         lag_2 (int): Optional second lag of seasonality which is averaged with first lag to produce forecast.
         interval_method (str): 'inferred_normal' (level-based, the long-standing default) or
             'seasonal_residual', the empirical quantile of |y[t] - y[t - k * lag_1]| for the
-            k-th season ahead, which is exactly the error a tiled seasonal forecast makes there.
+            k-th season ahead, which is exactly the error a tiled seasonal forecast makes there
+            (exact for method='lastvalue' without lag_2; an approximation for mean/median or lag_2).
             Much tighter on strongly seasonal data.
 
     """
@@ -675,7 +696,11 @@ class SeasonalNaive(ModelObject):
         method_choice = random.choices(
             ['mean', 'median', 'lastvalue'], [0.4, 0.2, 0.4]
         )[0]
-        return {'method': method_choice, 'lag_1': lag_1_choice, 'lag_2': lag_2_choice}
+        params = {'method': method_choice, 'lag_1': lag_1_choice, 'lag_2': lag_2_choice}
+        # key omitted for the default so existing model IDs are unchanged
+        if random.random() < 0.3:
+            params['interval_method'] = 'seasonal_residual'
+        return params
 
     def get_params(self):
         """Return dict of current parameters."""
@@ -5354,7 +5379,9 @@ class BallTreeRegressionMotif(ModelObject):
         A, self.windows = tree.query(self.Xb, k=neighbor_count)
         # k=1 returns 1-D arrays from KDTree; keep (n_series, k) for the reshapes below
         A = np.asarray(A).reshape(self.Xb.shape[0], neighbor_count)
-        self.windows = np.asarray(self.windows).reshape(self.Xb.shape[0], neighbor_count)
+        self.windows = np.asarray(self.windows).reshape(
+            self.Xb.shape[0], neighbor_count
+        )
 
         # extend data to future to assure full length for windows, forward fill
         if self.extend_df:
