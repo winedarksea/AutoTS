@@ -168,6 +168,9 @@ class AutoTS(object):
         force_gc (bool): if True, run gc.collect() after each model run. Probably won't make much difference.
         horizontal_ensemble_validation (bool): True is slower but more reliable model selection on unstable data, if horz. ensembles are used
         custom metric (callable): a function to generate a custom metric. Expects func(A, F, df_train, prediction_interval) where the first three are np arrays of wide style 2d.
+            Returns one value per series (higher is worse); scored via metric_weighting 'custom_weighting'.
+            If its signature names upper_forecast and lower_forecast (or takes **kwargs), the 2d interval bounds are also passed as those keywords.
+            Must be picklable when n_jobs > 1 (a module-level function or class instance, not a lambda).
         verbose (int): setting to 0 or lower should reduce most output. Higher numbers give more output.
         n_jobs (int): Number of cores available to pass to parallel processing. A joblib context manager can be used instead (pass None in this case). Also 'auto'.
 

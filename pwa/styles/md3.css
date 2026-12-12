@@ -373,10 +373,25 @@ body {
   max-width: 1080px;
   margin: 0 auto;
   padding: 4px 24px 24px;
-  text-align: right;
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 10px;
   font-size: .8rem;
 }
-.md-footer a { color: var(--md-on-surface-variant); }
+.md-footer a {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--md-on-surface-variant);
+  text-decoration: none;
+  border-radius: 4px;
+}
+.md-footer a:hover { color: var(--md-on-surface); text-decoration: underline; }
+.md-footer a:focus-visible { outline: 3px solid var(--md-primary-container); outline-offset: 2px; }
+.md-footer-glyph { display: inline-flex; }
+.md-footer-glyph-svg { width: 14px; height: 14px; display: block; }
+.md-footer-sep { color: var(--md-outline-variant); }
 
 /* Card */
 .md-card {

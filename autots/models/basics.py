@@ -7,7 +7,6 @@ import warnings
 import random
 import datetime
 from collections import OrderedDict
-from statistics import NormalDist
 import numpy as np
 import pandas as pd
 from autots.models.base import (
@@ -419,6 +418,77 @@ class AverageValueNaive(ModelObject):
         }
 
 
+def _nan_column_quantile(values, quantile):
+    """Per-column linear-interpolated quantile ignoring NaN, fully vectorized.
+
+    np.nanquantile loops over columns in Python, too slow for thousands of series.
+    All-NaN columns return NaN.
+    """
+    sorted_values = np.sort(values, axis=0)  # NaN sorts last
+    finite_count = np.isfinite(values).sum(axis=0)
+    position = quantile * np.maximum(finite_count - 1, 0)
+    below = np.floor(position).astype(int)
+    above = np.minimum(below + 1, np.maximum(finite_count - 1, 0))
+    fraction = position - below
+    low = np.take_along_axis(sorted_values, below[None, :], axis=0)[0]
+    high = np.take_along_axis(sorted_values, above[None, :], axis=0)[0]
+    result = low + fraction * (high - low)
+    return np.where(finite_count > 0, result, np.nan)
+
+
+def seasonal_difference_margin(
+    values, lag, forecast_length, prediction_interval, max_distinct_seasons=24
+):
+    """Symmetric interval half-width for a tiled seasonal forecast.
+
+    Row h of the forecast repeats y[T - k * lag] with k = h // lag + 1, so its error is
+    distributed as y[t] - y[t - k * lag]. The central `prediction_interval` margin is the
+    matching quantile of |y[t] - y[t - k * lag]|: on stationary data it stays flat, on
+    trending or random-walk data it widens, without assuming either (z * sqrt(k) * std
+    over-covered at 95-99% for 80% asked on stationary seasonal series).
+
+    A k is usable while at least one full season of differences remains; larger k reuse
+    the largest usable one. Beyond `max_distinct_seasons` distinct k, the margin is
+    computed on a geometric grid of k and interpolated (lag 1 with a long horizon).
+    Returns array (forecast_length, n_series); series without differences get 0.
+    """
+    rows = values.shape[0]
+    lag = max(min(int(lag), rows - 1), 1)
+    seasons_ahead = np.arange(forecast_length) // lag + 1
+    usable_max = max((rows - lag) // lag, 1)
+    seasons_ahead = np.minimum(seasons_ahead, usable_max)
+    distinct = np.unique(seasons_ahead)
+    if len(distinct) > max_distinct_seasons:
+        grid = np.unique(
+            np.round(
+                np.geomspace(distinct[0], distinct[-1], max_distinct_seasons)
+            ).astype(int)
+        )
+    else:
+        grid = distinct
+    grid_margins = np.empty((len(grid), values.shape[1]))
+    for position, seasons in enumerate(grid):
+        step = seasons * lag
+        absolute_differences = np.abs(values[step:] - values[:-step])
+        grid_margins[position] = _nan_column_quantile(
+            absolute_differences, prediction_interval
+        )
+    grid_margins = np.nan_to_num(grid_margins, nan=0.0, posinf=0.0, neginf=0.0)
+    if len(grid) == len(distinct):
+        lookup = np.searchsorted(grid, seasons_ahead)
+        return grid_margins[lookup]
+    # interpolate each series across k (vectorized over series via index weights)
+    upper_index = np.clip(np.searchsorted(grid, seasons_ahead), 1, len(grid) - 1)
+    lower_index = upper_index - 1
+    weight = (seasons_ahead - grid[lower_index]) / (
+        grid[upper_index] - grid[lower_index]
+    )
+    return (
+        grid_margins[lower_index] * (1 - weight)[:, None]
+        + grid_margins[upper_index] * weight[:, None]
+    )
+
+
 class SeasonalNaive(ModelObject):
     """Naive forecasting predicting a dataframe with seasonal (lag) forecasts.
 
@@ -432,8 +502,9 @@ class SeasonalNaive(ModelObject):
         lag_1 (int): The lag of the seasonality, should int > 1.
         lag_2 (int): Optional second lag of seasonality which is averaged with first lag to produce forecast.
         interval_method (str): 'inferred_normal' (level-based, the long-standing default) or
-            'seasonal_residual', the spread of this model's own lag_1 errors, widening by
-            one error variance per season ahead. Much tighter on strongly seasonal data.
+            'seasonal_residual', the empirical quantile of |y[t] - y[t - k * lag_1]| for the
+            k-th season ahead, which is exactly the error a tiled seasonal forecast makes there.
+            Much tighter on strongly seasonal data.
 
     """
 
@@ -480,15 +551,8 @@ class SeasonalNaive(ModelObject):
 
         df_length = self.train_shape[0]
         if self.interval_method == 'seasonal_residual':
-            # root mean square of y[t] - y[t - lag_1]: the errors this forecast makes
-            values = df.to_numpy(dtype=float)
-            lag = max(min(self.lag_1, df_length - 1), 1)
-            seasonal_errors = values[lag:] - values[:-lag]
-            observed = np.isfinite(seasonal_errors)
-            self.seasonal_error_std = np.sqrt(
-                (np.where(observed, seasonal_errors, 0.0) ** 2).sum(axis=0)
-                / np.maximum(observed.sum(axis=0), 1)
-            )
+            # differences are taken in predict, where the horizon sets the seasons needed
+            self.seasonal_residual_values = df.to_numpy(dtype=float)
         self.tile_values_lag_2 = None
         if self.method in ['mean', 'median']:
             tile_index = np.tile(
@@ -568,12 +632,11 @@ class SeasonalNaive(ModelObject):
             return df
         else:
             if self.interval_method == 'seasonal_residual':
-                seasons_ahead = np.arange(forecast_length) // tile_len + 1
-                z_score = NormalDist().inv_cdf(0.5 + self.prediction_interval / 2)
-                margin = (
-                    z_score
-                    * np.sqrt(seasons_ahead)[:, None]
-                    * self.seasonal_error_std[None, :]
+                margin = seasonal_difference_margin(
+                    self.seasonal_residual_values,
+                    lag=tile_len,
+                    forecast_length=forecast_length,
+                    prediction_interval=self.prediction_interval,
                 )
                 upper_forecast = df + margin
                 lower_forecast = df - margin

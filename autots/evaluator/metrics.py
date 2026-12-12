@@ -591,6 +591,23 @@ def array_last_val(arr):
     return np.nan_to_num(numpy_ffill(arr[-100:].copy())[-1:, :])
 
 
+def _custom_metric_accepts_bounds(custom_metric):
+    """True if custom_metric can take upper_forecast/lower_forecast keywords.
+
+    Bounds are opt-in by signature so existing four-argument metrics keep working.
+    Class instances are inspected through their __call__.
+    """
+    import inspect
+
+    try:
+        params = inspect.signature(custom_metric).parameters
+    except (TypeError, ValueError):
+        return False
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return True
+    return "upper_forecast" in params and "lower_forecast" in params
+
+
 def full_metric_evaluation(
     A,
     F,
@@ -615,6 +632,7 @@ def full_metric_evaluation(
         F (np.array): array or df of forecasts
         return_components (bool): if True, return tuple of detailed errors
         custom metric (callable): a function to generate a custom metric. Expects func(A, F, df_train, prediction_interval) where the first three are np arrays of wide style 2d.
+            If its signature names upper_forecast and lower_forecast (or takes **kwargs), the interval bounds are also passed as those keywords.
     """
     # THIS IS USED IN AMFM so try to modify without changing inputs and outputs
     # arrays are faster for math than pandas dataframes
@@ -704,7 +722,17 @@ def full_metric_evaluation(
     ovm = full_errors > 0
 
     if custom_metric is not None:
-        score = custom_metric(A, F, df_train, prediction_interval)
+        if _custom_metric_accepts_bounds(custom_metric):
+            score = custom_metric(
+                A,
+                F,
+                df_train,
+                prediction_interval,
+                upper_forecast=upper_forecast,
+                lower_forecast=lower_forecast,
+            )
+        else:
+            score = custom_metric(A, F, df_train, prediction_interval)
     else:
         # when no custom metric function is provided, just output zero
         score = np.zeros_like(mate)

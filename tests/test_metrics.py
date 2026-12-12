@@ -341,3 +341,172 @@ class TestConstraint(unittest.TestCase):
         self.assertTrue(
             (predictions.upper_forecast.round(2).max() == np.array([13.00, 8.87])).all()
         )
+
+
+class FourArgumentMetric:
+    """Old-style custom metric: never sees the interval bounds."""
+
+    def __call__(self, A, F, df_train, prediction_interval):
+        return np.nanmean(np.abs(A - F), axis=0)
+
+
+class BoundsAwareMetric:
+    """Picklable class metric that opts into the bounds by naming them."""
+
+    def __call__(
+        self, A, F, df_train, prediction_interval, upper_forecast=None, lower_forecast=None
+    ):
+        width = np.nanmean(np.asarray(upper_forecast) - np.asarray(lower_forecast), axis=0)
+        return np.nanmean(np.abs(A - F), axis=0) + 0.0 * width
+
+
+class TestCustomMetricBounds(unittest.TestCase):
+    def _evaluate(self, custom_metric):
+        from autots.evaluator.metrics import full_metric_evaluation
+
+        rng = np.random.default_rng(0)
+        actual = rng.normal(10, 1, (6, 3))
+        forecast = actual + 0.5
+        return full_metric_evaluation(
+            actual,
+            forecast,
+            forecast + 1,
+            forecast - 1,
+            df_train=rng.normal(10, 1, (30, 3)),
+            prediction_interval=0.8,
+            custom_metric=custom_metric,
+        )
+
+    def test_four_argument_metric_still_runs(self):
+        result = self._evaluate(FourArgumentMetric())
+        np.testing.assert_allclose(result.loc["custom"].to_numpy(dtype=float), 0.5)
+
+    def test_keyword_metric_gets_bounds_shaped_like_forecast(self):
+        seen = {}
+
+        def metric(A, F, df_train, prediction_interval, upper_forecast, lower_forecast):
+            seen["upper"], seen["lower"] = upper_forecast, lower_forecast
+            return np.nanmean(upper_forecast - lower_forecast, axis=0)
+
+        result = self._evaluate(metric)
+        self.assertEqual(seen["upper"].shape, (6, 3))
+        self.assertEqual(seen["lower"].shape, (6, 3))
+        np.testing.assert_allclose(result.loc["custom"].to_numpy(dtype=float), 2.0)
+
+    def test_kwargs_metric_gets_bounds(self):
+        def metric(A, F, df_train, prediction_interval, **kwargs):
+            return np.nanmean(kwargs["upper_forecast"] - F, axis=0)
+
+        result = self._evaluate(metric)
+        np.testing.assert_allclose(result.loc["custom"].to_numpy(dtype=float), 1.0)
+
+    def test_class_metric_through_superfast_autots_fit(self):
+        from autots import AutoTS, load_daily
+
+        df = load_daily(long=False).iloc[-200:, :3]
+        model = AutoTS(
+            forecast_length=7,
+            model_list="superfast",
+            max_generations=1,
+            num_validations=1,
+            ensemble=None,
+            custom_metric=BoundsAwareMetric(),
+            metric_weighting={"custom_weighting": 1, "smape_weighting": 0},
+            n_jobs=1,
+            verbose=0,
+        ).fit(df)
+        custom = model.results()["custom"]
+        self.assertTrue(np.isfinite(custom).any())
+        import pickle
+
+        self.assertIsInstance(pickle.loads(pickle.dumps(BoundsAwareMetric())), BoundsAwareMetric)
+
+
+class TestGenerateScoreZeroWeight(unittest.TestCase):
+    """All-zero validation windows (solar at night) must not break the score."""
+
+    weighting = {
+        "custom_weighting": 5,
+        "mae_weighting": 1,
+        "spl_weighting": 3,
+        "smape_weighting": 0,
+        "rmse_weighting": 0,
+        "runtime_weighting": 0.01,
+    }
+
+    def _results(self, smape_values):
+        return pd.DataFrame(
+            {
+                "ID": ["seasonal_naive", "other"],
+                "TotalRuntimeSeconds": [1.0, 30.0],
+                "smape": smape_values,
+                "smape_weighted": smape_values,
+                "mae_weighted": [1.0, 1.2],
+                "rmse_weighted": [1.0, 1.0],
+                "custom_weighted": [1.0, 1.1],
+                "spl_weighted": [0.5, 0.6],
+            }
+        )
+
+    def test_zero_weight_smape_does_not_change_score(self):
+        from autots.evaluator.auto_model import generate_score
+
+        reference = generate_score(self._results([50.0, 60.0]), self.weighting, 0.8)
+        for smape_values in ([0.0, 0.0], [1e-4, 2.0], [np.nan, np.nan]):
+            score = generate_score(self._results(smape_values), self.weighting, 0.8)
+            self.assertTrue(np.isfinite(score).all(), smape_values)
+            np.testing.assert_allclose(score.to_numpy(), reference.to_numpy())
+        self.assertLess(reference.iloc[0], reference.iloc[1])
+        # near 10: custom 5 * 1 + mae 1 * 1 + spl 3 * 1 + small runtime
+        self.assertLess(abs(reference.iloc[0] - 9.0), 0.1)
+
+    def test_weighted_smape_still_used(self):
+        from autots.evaluator.auto_model import generate_score
+
+        weighting = dict(self.weighting, smape_weighting=1)
+        low = generate_score(self._results([50.0, 60.0]), weighting, 0.8)
+        high = generate_score(self._results([50.0, 100.0]), weighting, 0.8)
+        self.assertGreater(high.iloc[1], low.iloc[1])
+
+
+class NaNMetric:
+    """Custom metric that cannot score this forecast (e.g. it diverged to 1e294)."""
+
+    def __call__(self, actual, forecast, df_train, prediction_interval):
+        return np.full(np.shape(actual)[1], np.nan)
+
+
+class TestAllNaNMetricIsNotBest(unittest.TestCase):
+    """A metric NaN on every series must stay NaN in avg_metrics_weighted, not 0."""
+
+    def test_all_nan_custom_metric_ranks_last(self):
+        from autots.evaluator.auto_model import generate_score
+
+        index = pd.date_range("2024-01-01", periods=12, freq="D")
+        rng = np.random.default_rng(0)
+        actual = pd.DataFrame(
+            rng.normal(10, 1, (12, 3)), index=index, columns=list("abc")
+        )
+        df_train = pd.DataFrame(rng.normal(10, 1, (40, 3)), columns=list("abc"))
+        prediction = PredictionObject(
+            forecast=actual + 0.5,
+            upper_forecast=actual + 2,
+            lower_forecast=actual - 2,
+            prediction_interval=0.9,
+        )
+        prediction.evaluate(actual, df_train=df_train, custom_metric=NaNMetric())
+        self.assertTrue(np.isnan(prediction.avg_metrics_weighted["custom"]))
+        # metrics with values are unchanged by the min_count rule
+        self.assertAlmostEqual(prediction.avg_metrics_weighted["mae"], 0.5)
+
+        results = pd.DataFrame(
+            {
+                "ID": ["diverged", "good"],
+                "TotalRuntimeSeconds": [1.0, 1.0],
+                "smape": [200.0, 10.0],
+                "smape_weighted": [200.0, 10.0],
+                "custom_weighted": [prediction.avg_metrics_weighted["custom"], 0.7],
+            }
+        )
+        score = generate_score(results, {"custom_weighting": 1}, 0.9)
+        self.assertGreater(score.iloc[0], score.iloc[1])

@@ -1446,10 +1446,11 @@ class PredictionObject(object):
         if len(series_weights) != self.forecast.shape[1]:
             series_weights = {col: series_weights[col] for col in self.forecast.columns}
 
-        # this weighting won't work well if entire metrics are NaN
-        # but results should still be comparable
+        # min_count=1: a metric that is NaN on every series stays NaN. A plain
+        # skipna sum turned it into 0, the best possible value, so a diverged model
+        # whose custom metric was NaN won selection outright.
         self.avg_metrics_weighted = (self.per_series_metrics * series_weights).sum(
-            axis=1, skipna=True
+            axis=1, skipna=True, min_count=1
         ) / sum(series_weights.values())
         self.avg_metrics = self.per_series_metrics.mean(axis=1, skipna=True)
         if False:

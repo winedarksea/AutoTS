@@ -4,6 +4,8 @@ This is a browser app for time-series forecasting. All computation runs locally
 in your browser via Pyodide (Python compiled to WebAssembly). There is no server
 and no API key.
 
+Source (AutoTS library): https://github.com/winedarksea/AutoTS
+
 ## How forecasting works here
 
 Every capability is a "command" dispatched to a shared Python core

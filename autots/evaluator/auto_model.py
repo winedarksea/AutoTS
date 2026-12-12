@@ -3315,8 +3315,13 @@ def generate_score(
             divisor_results['smape_weighted'] != 0
         ].min()
         smape_score = model_results['smape_weighted'] / smape_scaler
-        overall_score = smape_score * smape_weighting
-        score_dict['smape'] = smape_score * smape_weighting
+        # a zero-weight metric must not touch the score: smape is NaN when every
+        # model scores 0 (all-zero windows, e.g. solar at night) and NaN * 0 = NaN
+        if smape_weighting != 0:
+            overall_score = smape_score * smape_weighting
+        else:
+            overall_score = pd.Series(0.0, index=model_results.index)
+        score_dict['smape'] = overall_score.copy()
         if mae_weighting != 0:
             mae_scaler = divisor_results['mae_weighted'][
                 divisor_results['mae_weighted'] != 0
@@ -3454,7 +3459,41 @@ def generate_score(
             spl_score = model_results['spl_weighted'] / spl_scaler
             score_dict['spl'] = spl_score * spl_weighting
             overall_score = overall_score + (spl_score * spl_weighting)
-        smape_median = smape_score.median()
+        # Runtime and the 0-1 metrics are put on the scale of the accuracy score.
+        # Only the weighted accuracy terms may set that scale: an unweighted smape
+        # with a near-zero best value scaled runtime into the hundreds, or to NaN.
+        accuracy_weight_total = sum(
+            abs(weight)
+            for weight in (
+                smape_weighting,
+                mae_weighting,
+                rmse_weighting,
+                made_weighting,
+                mage_weighting,
+                custom_weighting,
+                mle_weighting,
+                imle_weighting,
+                maxe_weighting,
+                mqae_weighting,
+                dwae_weighting,
+                ewmae_weighting,
+                uwmse_weighting,
+                mate_weighting,
+                wasserstein_weighting,
+                dwd_weighting,
+                matse_weighting,
+                smoothness_weighting,
+                spl_weighting,
+            )
+        )
+        if smape_weighting != 0:
+            smape_median = smape_score.median()
+        elif accuracy_weight_total > 0:
+            smape_median = (overall_score / accuracy_weight_total).median()
+        else:
+            smape_median = np.nan
+        if not np.isfinite(smape_median) or smape_median <= 0:
+            smape_median = 1.0
         if runtime_weighting != 0:
             runtime = model_results['TotalRuntimeSeconds'] + 100
             runtime_scaler = runtime.min()  # [runtime != 0]
