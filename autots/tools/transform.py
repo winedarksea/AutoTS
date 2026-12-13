@@ -1067,8 +1067,11 @@ class RollingMeanTransformer(EmptyTransformer):
 
     @staticmethod
     def get_new_params(method: str = "random"):
-        bool_c = random.choices([True, False], [0.8, 0.2])[0]
+        bool_c = random.choices([True, False], [0.95, 0.05])[0]
         center = random.choices([True, False], [0.5, 0.5])[0]
+        if not bool_c:
+            # fixed=False must invert forecasts, which centered windows cannot do (see fit)
+            center = False
         macro_micro = random.choices([True, False], [0.2, 0.8])[0]
         if macro_micro:
             choice = random.choice([3, 7, 10, 12, 28, 90, 180, 360])
@@ -1091,7 +1094,13 @@ class RollingMeanTransformer(EmptyTransformer):
             df (pandas.DataFrame): input dataframe
         """
         self.shape = df.shape
+        self.fit_start_index = df.index[0]
         if not self.macro_micro:
+            if not self.fixed and self.center:
+                # a centered window's rolling mean at the forecast edge needs future values, so it cannot be inverted
+                raise ValueError(
+                    "RollingMeanTransformer fixed=False requires center=False to invert forecasts"
+                )
             self.last_values = df.tail(self.window).ffill().bfill()
             self.first_values = df.head(self.window).ffill().bfill()
 
@@ -1159,52 +1168,64 @@ class RollingMeanTransformer(EmptyTransformer):
         """
         if self.macro_micro:
             macro = df[self.columns]
-            micro = df[df.columns.difference(self.columns)]
-            micro = micro.rename(columns=lambda x: str(x)[: -len(self.suffix)])[
-                self.columns
-            ]
+            # micro names are built as str(label) + suffix in transform; select by that exact name and
+            # restore the original labels positionally, so non-str labels (e.g. int) round-trip
+            micro = df[[str(x) + self.suffix for x in self.columns]]
+            micro.columns = self.columns
             return macro + micro
         elif self.fixed:
             return df
+        elif trans_method == "original" or (
+            len(df.index) > 0 and df.index[0] == self.fit_start_index
+        ):
+            return self._invert_in_sample(df)
         else:
-            window = self.window
-            if trans_method == "original":
-                staged = self.first_values
-                diffed = (df.astype(float).diff() * window).tail(len(df.index) - window)
-                temp_cols = diffed.columns
-                for n in range(len(diffed.index)):
-                    temp_index = diffed.index[n]
-                    temp_row = diffed.iloc[n].reset_index(drop=True) + staged.iloc[
-                        n
-                    ].reset_index(drop=True).astype(float)
-                    temp_row = pd.DataFrame(
-                        temp_row.values.reshape(1, len(temp_row)), columns=temp_cols
-                    )
-                    temp_row.index = pd.DatetimeIndex([temp_index])
-                    staged = pd.concat([staged, temp_row], axis=0)
-                return staged
-            # a rolling mean current diff value is the difference between the tail of the window and the incoming value
-            elif trans_method == "forecast":
-                tail_len = df.shape[0]
-                staged = self.last_values
-                # these are all rolling values at first (forecast rolling and historic)
-                df = pd.concat([self.last_rolling, df], axis=0).astype(float)
-                diffed = df.diff()  # * window
-                # diffed = diffed.tail(len(diffed.index) - 1)
-                diffed = diffed.tail(tail_len)
-                # self.diffed = diffed
-                temp_cols = diffed.columns
-                for n in range(len(diffed.index)):
-                    temp_index = diffed.index[n]
-                    temp_row = diffed.iloc[n].reset_index(drop=True) + staged.iloc[
-                        n
-                    ].reset_index(drop=True).astype(float)
-                    temp_row = pd.DataFrame(
-                        temp_row.values.reshape(1, len(temp_row)), columns=temp_cols
-                    )
-                    temp_row.index = pd.DatetimeIndex([temp_index])
-                    staged = pd.concat([staged, temp_row], axis=0)
-                return staged.tail(tail_len)
+            return self._invert_forecast(df)
+
+    @staticmethod
+    def _restore_lagged_cumulative(seeds, increments, lag):
+        """Solves y[k] = y[k - lag] + increments[k], with the first `lag` values of y given by seeds.
+
+        Vectorized: reshape increments into blocks of `lag` rows and cumsum down the block axis, so each
+        residue class mod lag is an independent running sum. No loop over rows or columns.
+        """
+        n_rows, n_cols = increments.shape
+        if n_rows == 0:
+            return np.empty((0, n_cols))
+        n_blocks = -(-n_rows // lag)
+        padded = np.zeros((n_blocks * lag, n_cols))
+        padded[:n_rows] = increments
+        blocks = padded.reshape(n_blocks, lag, n_cols)
+        restored = seeds[None, :, :] + np.cumsum(blocks, axis=0)
+        return restored.reshape(n_blocks * lag, n_cols)[:n_rows]
+
+    def _invert_in_sample(self, df):
+        """Inverts rolling means for the full training series, starting at its first row.
+
+        Why lag=window: the window sum changes by y[t] - y[t - window] per step, so
+        y[t] = y[t - window] + window * (m[t] - m[t - 1]). Seeds are the true first `window` values from fit.
+        """
+        window = self.window
+        means = df.to_numpy(dtype=float)
+        increments = window * (means[window:] - means[window - 1 : -1])
+        seeds = self.first_values.to_numpy(dtype=float)
+        restored = self._restore_lagged_cumulative(seeds, increments, window)
+        return pd.DataFrame(
+            np.vstack([seeds, restored]), index=df.index, columns=df.columns
+        )
+
+    def _invert_forecast(self, df):
+        """Inverts rolling-mean forecasts that immediately follow the training data.
+
+        Seeds are the last `window` training values, and the first increment uses the last training rolling mean.
+        """
+        window = self.window
+        last_mean = self.last_rolling.to_numpy(dtype=float)[-1:]
+        means = np.vstack([last_mean, df.to_numpy(dtype=float)])
+        increments = window * np.diff(means, axis=0)
+        seeds = self.last_values.to_numpy(dtype=float)
+        restored = self._restore_lagged_cumulative(seeds, increments, window)
+        return pd.DataFrame(restored, index=df.index, columns=df.columns)
 
 
 class SeasonalDifference(EmptyTransformer):
@@ -1763,16 +1784,44 @@ class DifferencedTransformer:
                 - 'forecast' inverse the transform on a dataset immediately following the original.
         """
         if trans_method == "original":
-            df_with_first = pd.concat(
-                [self.first_values, df.tail(df.shape[0] - self.lag)]
+            # first `lag` rows are the untransformed originals, the rest are rebuilt from them
+            rebuilt_rest = self._rebuild_levels_from_seed(
+                df.iloc[self.lag :], self.first_values
             )
-            return df_with_first.cumsum()
+            index = self.first_values.index.append(df.index[self.lag :])
+            values = np.concatenate(
+                [self.first_values.to_numpy(dtype=float), rebuilt_rest]
+            )
+            return pd.DataFrame(values, index=index, columns=df.columns)
         elif trans_method == "forecast":
-            df_len = df.shape[0]
-            df_with_last = pd.concat([self.last_values, df])
-            return df_with_last.cumsum().tail(df_len)
+            rebuilt = self._rebuild_levels_from_seed(df, self.last_values)
+            return pd.DataFrame(rebuilt, index=df.index, columns=df.columns)
         else:
             raise ValueError("Invalid transformation method specified.")
+
+    @staticmethod
+    def _cumsum_skipping_nan(values, axis=0):
+        """Cumsum that skips NaN like pandas: NaN positions stay NaN, sums continue past them."""
+        summed = np.nancumsum(values, axis=axis)
+        return np.where(np.isnan(values), np.nan, summed)
+
+    def _rebuild_levels_from_seed(self, differences, seed_frame):
+        """Invert y[t] = d[t] + y[t - lag] given the `lag` levels immediately before `differences`.
+
+        Why: each residue class (row position mod lag) is an independent cumsum started from
+        its own seed row. Reshaping to (blocks, lag, columns) does all classes at once.
+        """
+        diff_values = differences.to_numpy(dtype=float)
+        n_rows, n_cols = diff_values.shape
+        # ceiling division: a forecast shorter than lag still makes one (padded) block
+        n_blocks = -(-n_rows // self.lag)
+        padded = np.zeros((n_blocks * self.lag, n_cols))
+        # zero padding sits after the real rows, so it cannot change any real cumsum
+        padded[:n_rows] = diff_values
+        blocks = padded.reshape(n_blocks, self.lag, n_cols)
+        seed = seed_frame.to_numpy(dtype=float).reshape(1, self.lag, n_cols)
+        levels = self._cumsum_skipping_nan(blocks, axis=0) + seed
+        return levels.reshape(n_blocks * self.lag, n_cols)[:n_rows]
 
 
 class PctChangeTransformer(EmptyTransformer):
@@ -2238,28 +2287,16 @@ class Discretize(EmptyTransformer):
                     bins = np.cumsum(bins, dtype=float, axis=0)
                     bins[2:] = bins[2:] - bins[:-2]
                     bins = bins[2 - 1 :] / 2
-                    binned = (np.abs(df.to_numpy() - bins)).argmin(axis=0)
                 elif self.discretization == "lower":
+                    # keep the n_bins lower edges: bin k spans [bins[k], bins[k + 1])
                     bins = np.delete(bins, (-1), axis=0)
-                    binned = (
-                        np.sum(
-                            df.to_numpy()[:, np.newaxis, :] < bins[:, np.newaxis, :],
-                            axis=0,
-                        )[:, 0, :]
-                        - 1
-                    )
                 elif self.discretization == "upper":
+                    # keep the n_bins upper edges: bin k spans (bins[k - 1], bins[k]]
                     bins = np.delete(bins, (0), axis=0)
-                    binned = np.sum(
-                        df.to_numpy()[:, np.newaxis, :] <= bins[:, np.newaxis, :],
-                        axis=0,
-                    )[:, 0, :]
-                self.bins = bins
-                # binned = (np.abs(df.to_numpy() - self.bins)).argmin(axis=0)
-                indices = np.indices(binned.shape)[1]
-                bins_reshaped = self.bins.reshape((self.n_bins, len(df.columns)))
+                # self.bins is 2D (n_bins, n_columns): bin centers for center, edges otherwise
+                self.bins = bins.reshape((self.n_bins, len(df.columns)))
                 df = pd.DataFrame(
-                    bins_reshaped[binned, indices],
+                    self._discretized_values(df.to_numpy()),
                     index=self.df_index,
                     columns=self.df_colnames,
                 )
@@ -2290,15 +2327,42 @@ class Discretize(EmptyTransformer):
                 df2.index = df.index
                 df2.columns = self.df_colnames
             else:
-                binned = (np.abs(df.to_numpy() - self.bins)).argmin(axis=0)
-                indices = np.indices(binned.shape)[1]
-                bins_reshaped = self.bins.reshape((self.n_bins, df.shape[1]))
                 df2 = pd.DataFrame(
-                    bins_reshaped[binned, indices],
+                    self._discretized_values(df.to_numpy()),
                     index=df.index,
                     columns=self.df_colnames,
                 )
         return df2
+
+    def _assign_bin_indices(self, values):
+        """Index of the bin each value falls into, per self.discretization.
+
+        Why: lower/upper must use the bin a value falls in, not the nearest edge; nearest-edge
+        snapping returns the wrong edge for in-between values. Outputs are clipped to valid bins.
+        """
+        last_bin = self.n_bins - 1
+        values_3d = values[np.newaxis]
+        if self.discretization == "center":
+            return np.abs(values_3d - self.bins[:, np.newaxis, :]).argmin(axis=0)
+        if self.discretization == "lower":
+            # edges at or below value; bin k starts at edge k, so subtract one
+            edges_at_or_below = np.sum(values_3d >= self.bins[:, np.newaxis, :], axis=0)
+            return np.clip(edges_at_or_below - 1, 0, last_bin)
+        if self.discretization == "upper":
+            # bin k ends at upper edge k, so the bin index is the count of edges strictly below value
+            edges_strictly_below = np.sum(
+                values_3d > self.bins[:, np.newaxis, :], axis=0
+            )
+            return np.clip(edges_strictly_below, 0, last_bin)
+        raise ValueError(
+            f"Discretize discretization {self.discretization} not recognized"
+        )
+
+    def _discretized_values(self, values):
+        """Map each value (rows x columns numpy array) to its bin's center or edge value."""
+        bin_indices = self._assign_bin_indices(values)
+        column_indices = np.indices(bin_indices.shape)[1]
+        return self.bins[bin_indices, column_indices]
 
     def inverse_transform(self, df, trans_method: str = "forecast"):
         """Return data to original *or* forecast form.
@@ -2806,8 +2870,9 @@ class PCA(EmptyTransformer):
                 return_df.columns = self.columns
             return return_df
         else:
+            # new dates at predict time: take the index of the input, not the training index
             if return_df.shape[1] == len(self.columns):
-                return pd.DataFrame(return_df, index=self.index, columns=self.columns)
+                return pd.DataFrame(return_df, index=df.index, columns=self.columns)
             else:
                 return pd.DataFrame(return_df, index=df.index).rename(
                     columns=lambda x: "pca_" + str(x)
@@ -2874,9 +2939,7 @@ class MeanDifference(EmptyTransformer):
         Args:
             df (pandas.DataFrame): input dataframe
         """
-        return (df - df.mean(axis=1).shift(self.lag).values[..., None]).fillna(
-            method="bfill"
-        )
+        return (df - df.mean(axis=1).shift(self.lag).values[..., None]).bfill()
 
     def fit_transform(self, df):
         """Fits and Returns Magical DataFrame
@@ -4155,7 +4218,9 @@ class LocalLinearTrend(EmptyTransformer):
             raise ValueError(f"rolling_window {self.rolling_window} arg is not valid")
         elif self.rolling_window < 1:
             self.rolling_window = int(self.rolling_window * len(self.dates))
-        self.rolling_window = int(min(max(self.rolling_window, 2), len(self.dates)))
+        # minimum 3: window_lin_reg_mean_no_nan's trailing window holds only int((window - 1) / 2) + 1 valid
+        # points, so window 2 leaves one point there, giving zero variance, a NaN slope, and NaN forecasts
+        self.rolling_window = int(min(max(self.rolling_window, 3), len(self.dates)))
 
         """
         if self.n_tails <= 0:
@@ -4323,10 +4388,10 @@ class LocalLinearTrend(EmptyTransformer):
         """
         if self.macro_micro:
             macro = df[self.columns]
-            micro = df[df.columns.difference(self.columns)]
-            micro = micro.rename(columns=lambda x: str(x)[: -len(self.suffix)])[
-                self.columns
-            ]
+            # micro names are built as str(label) + suffix in transform; select by that exact name and
+            # restore the original labels positionally, so non-str labels (e.g. int) round-trip
+            micro = df[[str(x) + self.suffix for x in self.columns]]
+            micro.columns = self.columns
             return macro + micro
         else:
             dates = df.index.to_julian_date()
@@ -4572,7 +4637,8 @@ class RegressionFilter(EmptyTransformer):
             if self.trend_method == "local_linear":
                 detrend = self.trend.transform(df)
             else:
-                trend_diff = deseason.rolling(
+                # trend_first detrends the raw input, so the rolling mean must come from df
+                trend_diff = df.rolling(
                     self.rolling_window, center=True, min_periods=1
                 ).mean()
                 detrend = df - trend_diff
@@ -5317,10 +5383,10 @@ class CenterSplit(EmptyTransformer):
             df (pandas.DataFrame): input dataframe
         """
         macro = df[self.columns]
-        micro = df[df.columns.difference(self.columns)]
-        micro = micro.rename(columns=lambda x: str(x)[: -len(self.suffix)])[
-            self.columns
-        ]
+        # micro names are built as str(label) + suffix in _fit/transform; select by that exact name and
+        # restore the original labels positionally, so non-str labels (e.g. int) round-trip
+        micro = df[[str(x) + self.suffix for x in self.columns]]
+        micro.columns = self.columns
         if self.center == "median":
             return macro * micro + self.median
         else:
@@ -7745,7 +7811,8 @@ class ReconciliationTransformer(EmptyTransformer):
                 bottom_data, assume_centered=False
             )
         else:
-            self.cov_bottom_ = np.cov(bottom_data, rowvar=False)
+            # atleast_2d: np.cov returns a 0-d array for a single column (1 series)
+            self.cov_bottom_ = np.atleast_2d(np.cov(bottom_data, rowvar=False))
 
         self.fitted_ = True
         return self
@@ -7900,7 +7967,7 @@ class ReconciliationTransformer(EmptyTransformer):
                     y_all_forecast, assume_centered=False
                 )
             else:
-                cov_all_base = np.cov(y_all_forecast, rowvar=False)
+                cov_all_base = np.atleast_2d(np.cov(y_all_forecast, rowvar=False))
         else:
             raise ValueError(f"Unknown cov_source: {cov_source}")
 

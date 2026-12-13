@@ -13,6 +13,27 @@ import pandas as pd
 # from sklearn.metrics import r2_score
 
 
+def _observed_row_count(observed):
+    """Per-column count of rows where the actual is observed (not NaN).
+
+    Zero becomes NaN so that any mean divided by it comes out NaN, matching nanmean
+    on an all-NaN column. Unobserved actuals are missing data, not zero error rows,
+    so they must not enlarge the denominator of a mean.
+    """
+    count = np.count_nonzero(observed, axis=0).astype(float)
+    count[count == 0] = np.nan
+    return count
+
+
+def _mean_over_observed(values, observed):
+    """Per-column mean of values taken only over rows where observed is True.
+
+    Uses np.sum, not nansum, at observed rows: a NaN forecast there must still propagate
+    to NaN as the original np.mean did, rather than being silently dropped.
+    """
+    return np.sum(np.where(observed, values, 0.0), axis=0) / _observed_row_count(observed)
+
+
 def symmetric_mean_absolute_percentage_error(actual, forecast):
     """Expect two, 2-D numpy arrays of forecast_length * n series.
     Allows NaN in actuals, and corresponding NaN in forecast, but not unmatched NaN in forecast
@@ -187,20 +208,19 @@ def root_mean_square_error(actual, forecast):
 
 
 def containment(lower_forecast, upper_forecast, actual):
-    """Expects two, 2-D numpy arrays of forecast_length * n series.
+    """Fraction of non-NaN actuals that fall inside [lower_forecast, upper_forecast], per column.
+
+    NaN actuals are excluded from numerator and denominator. A column with no non-NaN
+    actuals returns NaN, as mae and smape do.
 
     Returns a 1-D array of results in len n series
 
     Args:
         actual (numpy.array): known true values
-        forecast (numpy.array): predicted values
     """
-    return (
-        np.count_nonzero(
-            (upper_forecast >= actual) & (lower_forecast <= actual), axis=0
-        )
-        / actual.shape[0]
-    )
+    observed = ~np.isnan(actual)
+    inside = (upper_forecast >= actual) & (lower_forecast <= actual)
+    return _mean_over_observed(inside, observed)
 
 
 def contour(A, F):
@@ -239,12 +259,12 @@ def _precomp_contour(diff_A, diff_F):
     """A measure of how well the actual and forecast follow the same pattern of change."""
 
     try:
-        # On the assumption flat lines common in forecasts,
-        # but exceedingly rare in real world
-        contour_result = np.sum(
+        # Rows where the actual diff is NaN (missing actual, or adjacent to one) are
+        # excluded; otherwise NaN -> 0 counts them as a fixed direction and penalizes a perfect forecast
+        contour_result = _mean_over_observed(
             (np.nan_to_num(diff_A) >= 0) == (np.nan_to_num(diff_F) > 0),
-            axis=0,
-        ) / (diff_F.shape[0])
+            ~np.isnan(diff_A),
+        )
     except Exception:
         contour_result = np.nan
     return contour_result
@@ -457,32 +477,49 @@ def smoothness(arr):
 
 
 def wasserstein(F, A):
-    """This version has sorting, which is perhaps less relevant on average than the unsorted."""
+    """This version has sorting, which is perhaps less relevant on average than the unsorted.
+
+    NaN actuals are unobserved: the forecast is masked at the same positions, and sorted
+    ranks past the observed count are excluded. Otherwise NaN sorts last and the actual
+    cumsum plateaus while the forecast cumsum keeps growing, so a perfect forecast scores > 0.
+    """
+    observed = ~np.isnan(A)
     # Step 1: Sort each column (perhaps a bit slow), is smallest to largest by default
-    sorted_P = np.sort(F, axis=0)
+    # NaN sorts to the end, so the observed values of both occupy the same leading ranks
+    sorted_P = np.sort(np.where(observed, F, np.nan), axis=0)
     sorted_A = np.sort(A, axis=0)
 
     # Step 2: Compute cumulative sums
     cumsum_P = np.cumsum(sorted_P, axis=0)
-    # actuals may have NaNs but forecasts should not
     cumsum_A = np.nancumsum(sorted_A, axis=0)
 
-    # Step 3: Compute L1 distance between cumulative sums
-    return np.mean(np.abs(cumsum_P - cumsum_A), axis=0)
+    # Step 3: Compute L1 distance between cumulative sums, over observed ranks only
+    return _mean_over_observed(np.abs(cumsum_P - cumsum_A), ~np.isnan(sorted_A))
 
 
 def unsorted_wasserstein(F, A):
-    """Also known as earth moving distance."""
-    cumsum_P = np.cumsum(F, axis=0)
+    """Also known as earth moving distance.
+
+    Forecast is zeroed at unobserved actual positions (NaN actuals contribute nothing
+    to nancumsum), and those rows are excluded from the mean.
+    """
+    observed = ~np.isnan(A)
+    cumsum_P = np.cumsum(np.where(observed, F, 0.0), axis=0)
     # actuals may have NaNs but forecasts should not
     cumsum_A = np.nancumsum(A, axis=0)
-    return np.mean(np.abs(cumsum_P - cumsum_A), axis=0)
+    return _mean_over_observed(np.abs(cumsum_P - cumsum_A), observed)
 
 
-def precomp_wasserstein(F, cumsum_A):
-    # sorted_P = np.sort(F, axis=0)
-    cumsum_P = np.cumsum(F, axis=0)
-    return np.mean(np.abs(cumsum_P - cumsum_A), axis=0)
+def precomp_wasserstein(F, cumsum_A, observed=None):
+    """Unsorted wasserstein with cumsum_A precomputed as np.nancumsum(A, axis=0).
+
+    observed (bool array, same shape as F, True where actual is not NaN). None means no NaN.
+    """
+    if observed is None:
+        cumsum_P = np.cumsum(F, axis=0)
+        return np.mean(np.abs(cumsum_P - cumsum_A), axis=0)
+    cumsum_P = np.cumsum(np.where(observed, F, 0.0), axis=0)
+    return _mean_over_observed(np.abs(cumsum_P - cumsum_A), observed)
 
 
 def _gaussian_kernel(x, data, bandwidth):
@@ -697,10 +734,20 @@ def full_metric_evaluation(
     # test for NaN, this allows faster calculations if no nan
     nan_flag = np.isnan(np.min(full_errors))
     # print(f"NaN Flag value is {nan_flag}")
+    # actual is observed where not NaN; means below divide by these rows only
+    observed = ~np.isnan(A)
+    observed_row_count = _observed_row_count(observed)
 
     # mean aggregate error, sum across all series, per timestamp then averaged
     if nan_flag:
-        mage = np.nanmean(np.abs(np.nansum(full_errors, axis=1)))
+        # a timestamp where every actual is unobserved has no error, so it is not a zero row
+        all_unobserved_rows = ~np.any(observed, axis=1)
+        timestamp_error_sums = np.where(
+            all_unobserved_rows, np.nan, np.nansum(full_errors, axis=1)
+        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", category=RuntimeWarning)
+            mage = np.nanmean(np.abs(timestamp_error_sums))
     else:
         mage = np.mean(np.abs(np.sum(full_errors, axis=1)))
 
@@ -719,6 +766,8 @@ def full_metric_evaluation(
 
     direc_sign = np.sign(F - last_of_array) == np.sign(A - last_of_array)
     weights = np.geomspace(1, 10, full_mae_errors.shape[0])[:, np.newaxis]
+    # NaN actual gives NaN sign, so direc_sign is False there; oda must skip those rows, not count them
+    oda_result = _mean_over_observed(direc_sign, observed)
     # calculate 'u' shaped weighting for uwmae
     u_weights = np.ones_like(weights)
     frac_shape = F.shape[0] * 0.1
@@ -779,7 +828,7 @@ def full_metric_evaluation(
             'maxe': np.max(filled_full_mae_errors, axis=0),  # TAKE MAX for AGG
             # origin directional accuracy
             # 'oda': np.nansum(direc_sign, axis=0) / F.shape[0],
-            'oda': np.nanmean(direc_sign, axis=0),
+            'oda': oda_result,
             # plus one to squared errors to assure errors in 0 to 1 are still bigger than abs error
             "dwae": (
                 (
@@ -792,7 +841,7 @@ def full_metric_evaluation(
                             ),
                             axis=0,
                         )
-                        / F.shape[0]
+                        / observed_row_count
                     )
                     / scaler
                 )
@@ -802,14 +851,17 @@ def full_metric_evaluation(
             # mean of values less than 85th percentile of error
             'mqae': mqae(full_mae_errors, q=0.85, nan_flag=nan_flag),
             # endpoint weighted mean absolute error
-            'ewmae': np.mean(
+            'ewmae': np.nansum(
                 filled_full_mae_errors * weights, axis=0
-            ),  # pronunciation guide: "eeeewwwwwwhh, ma!"
+            )
+            / observed_row_count,  # pronunciation guide: "eeeewwwwwwhh, ma!"
             # 'u' weighted (start and end highest priority) rmse
-            'uwmse': np.mean((filled_full_mae_errors * u_weights) ** 2, axis=0)
+            'uwmse': np.nansum((filled_full_mae_errors * u_weights) ** 2, axis=0)
+            / observed_row_count
             / scaler,
             'smoothness': smoothness(lF),
-            'wasserstein': precomp_wasserstein(F, cumsum_A) / scaler,
+            'wasserstein': precomp_wasserstein(F, cumsum_A, observed=observed) / scaler,
+            # diff_A is NaN where A or the prior A is NaN, unsorted_wasserstein masks those rows
             "dwd": unsorted_wasserstein(np.abs(diff_F), np.abs(diff_A))
             / scaler,  # differential wasserstein distance, pronounced "DUDE"
             "custom": score,

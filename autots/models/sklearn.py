@@ -1877,7 +1877,10 @@ class RollingRegression(ModelObject):
         if self.x_transform == 'FastICA':
             from sklearn.decomposition import FastICA
 
-            x_transformer = FastICA(n_components=None, random_state=2020, whiten=True)
+            # sklearn >= 1.1 removed whiten=True (bool) in favor of the string modes
+            x_transformer = FastICA(
+                n_components=None, random_state=2020, whiten='unit-variance'
+            )
         elif self.x_transform == 'Nystroem':
             from sklearn.kernel_approximation import Nystroem
 
@@ -2436,8 +2439,16 @@ class WindowRegression(ModelObject):
             self.fit_data(df)
         if forecast_length is None:
             forecast_length = self.forecast_length
-        if int(forecast_length) > int(self.forecast_length):
-            print("Regression must be refit to change forecast length!")
+        # direct mode models one fixed-length output block at fit time, so a longer
+        # horizon cannot be produced without refitting; 1step recurses and has no limit
+        if self.output_dim != '1step' and int(forecast_length) > int(
+            self.forecast_length
+        ):
+            raise ValueError(
+                f"WindowRegression output_dim='forecast_length' was fit with "
+                f"forecast_length={self.forecast_length} and cannot predict "
+                f"{forecast_length} steps; refit with a larger forecast_length"
+            )
         index = self.create_forecast_index(forecast_length=forecast_length)
         if isinstance(future_regressor, pd.Series):
             future_regressor = future_regressor.to_frame()
@@ -2544,17 +2555,19 @@ class WindowRegression(ModelObject):
             if isinstance(pred, pd.DataFrame):
                 pred = pred.to_numpy(dtype=np.float32)
             cY = pd.DataFrame(self.model.predict(pred.astype(float)))
+            # model output always spans the fitted horizon; timesteps must follow it
+            # so a shorter request can be sliced from the front below
             if self.input_dim == 'multivariate':
                 cY.index = ['values']
                 cY.columns = np.tile(self.column_names, reps=self.forecast_length)
                 cY = cY.transpose().reset_index()
                 cY['timestep'] = np.repeat(
-                    range(forecast_length), repeats=len(self.column_names)
+                    range(self.forecast_length), repeats=len(self.column_names)
                 )
                 cY = pd.pivot_table(cY, index='timestep', columns='index')
             else:
                 cY = cY.transpose()
-            df = cY
+            df = cY.iloc[:forecast_length]
 
         df.columns = self.column_names
         df.index = index
@@ -2909,6 +2922,10 @@ class DatepartRegression(ModelObject):
             'regression_type': self.regression_type,
         }
         return parameter_dict
+
+
+# regressors whose target domain is y >= 0 (log-link); sklearn rejects negative y
+NON_NEGATIVE_TARGET_MODELS = {'PoissonRegresssion'}
 
 
 class MultivariateRegression(ModelObject):
@@ -3894,12 +3911,26 @@ class MultivariateRegression(ModelObject):
 
     def _augment_with_synthetic_bounds(self):
         """Optionally prepend synthetic boundary samples to training data."""
+        original_row_count = len(self.Y)
         self.X, self.Y = augment_with_synthetic_bounds(
             self.X,
             self.Y,
             ratio=self.synthetic_boundary_ratio,
             random_seed=self.random_seed,
         )
+        # The synthetic generator extrapolates targets below the observed minimum,
+        # which is invalid for log-link models. Synthetic rows are prepended, so
+        # clip only that leading block; real targets are already in-domain.
+        synthetic_row_count = len(self.Y) - original_row_count
+        if (
+            synthetic_row_count > 0
+            and self.regression_model['model'] in NON_NEGATIVE_TARGET_MODELS
+        ):
+            Y_array = np.asarray(self.Y, dtype=float)
+            Y_array[:synthetic_row_count] = np.clip(
+                Y_array[:synthetic_row_count], a_min=0.0, a_max=None
+            )
+            self.Y = Y_array
 
 
 class VectorizedMultiOutputGPR:
@@ -4190,6 +4221,20 @@ class PreprocessingRegression(ModelObject):
                 df_list.append(new_df)
 
         max_history = 0 if self.max_history is None else abs(int(self.max_history))
+        # a window longer than the usable history can't be sliced and leaves no
+        # training targets. Clamp as WindowRegression.fit does, against the rows
+        # actually windowed (max_history caps them), so predict uses the same size.
+        history_rows = (
+            df.shape[0] if max_history == 0 else min(df.shape[0], max_history)
+        )
+        max_window = history_rows - (1 if one_step else forecast_length)
+        if max_window >= 1 and self.window_size > max_window:
+            if self.verbose > 0:
+                print(
+                    f"PreprocessingRegression window_size {self.window_size} exceeds "
+                    f"what {history_rows} observations allow, reduced to {max_window}"
+                )
+            self.window_size = max_window
         window_list = []
         for cdf in df_list:
             window_list.append(

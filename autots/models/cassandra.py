@@ -1051,7 +1051,11 @@ class Cassandra(ModelObject):
             trend_residuals.shape[1],
             axis=1,
         )
-        wind = 30 if self.trend_window is None else self.trend_window
+        # window can't exceed the history: the sliding-window tail correction in
+        # window_sum_mean_nan_tail needs at least ceil((wind - 1) / 2) rows, so long windows
+        # on short history (e.g. 364 on 120 rows) raised "negative dimensions"
+        wind = 30 if self.trend_window is None else int(self.trend_window)
+        wind = int(min(wind, trend_residuals.shape[0]))
         # the uneven fraction of the window goes at the ened
         # and minus one is because there will always be at least one real point
         w_1 = wind - 1

@@ -229,6 +229,13 @@ def long_to_wide(
     )
     df_wide = df_wide.sort_index(ascending=True)
 
+    # pivot_table(dropna=True) silently drops series whose values are all NaN; restore them as
+    # all-NaN columns so long and wide inputs agree. Only columns are restored, not rows.
+    all_series_ids = pd.Index(df_long[id_col].unique())
+    series_columns = df_wide.columns.union(all_series_ids)
+    series_columns.name = df_wide.columns.name
+    df_wide = df_wide.reindex(columns=series_columns)
+
     return pd.DataFrame(df_wide)
 
 

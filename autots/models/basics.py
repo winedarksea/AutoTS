@@ -337,9 +337,13 @@ class AverageValueNaive(ModelObject):
                 df_used.to_numpy(), axis=0, weights=weights
             )
         elif method == "trimmed_mean_20":
-            self.average_values = trimmed_mean(df_used, percent=0.2, axis=0)
+            self.average_values = trimmed_mean(
+                df_used.to_numpy(), percent=0.2, axis=0
+            )
         elif method == "trimmed_mean_40":
-            self.average_values = trimmed_mean(df_used, percent=0.4, axis=0)
+            self.average_values = trimmed_mean(
+                df_used.to_numpy(), percent=0.4, axis=0
+            )
         else:
             raise ValueError(f"method {method} not recognized")
         self.fit_runtime = datetime.datetime.now() - self.startTime
@@ -1251,6 +1255,35 @@ class MotifSimulation(ModelObject):
         }
 
 
+#: inverse-distance eps as a fraction of the mean positive distance; keeps an exact match
+#: (distance 0) finite and dominant. The absolute floor covers all-zero distance columns.
+_INVERSE_DISTANCE_RELATIVE_EPS = 1e-6
+_INVERSE_DISTANCE_ABSOLUTE_EPS = 1e-10
+
+
+def inverse_distance_weights(distances):
+    """Turn neighbour distances (lower = more similar) into np.average weights (higher = more similar).
+
+    Why: np.average weights must grow with similarity. Raw distances make the farthest
+    neighbours count most and give an exact match zero weight.
+
+    Normalises along axis 0 (the neighbour axis), so each series or forecast step is
+    independent. A column whose weights would all be zero (every neighbour at inf distance)
+    falls back to equal weights, so np.average never sees a zero-sum column.
+    """
+    distances = np.asarray(distances, dtype=float)
+    is_finite = np.isfinite(distances)
+    # NaN and inf distances get zero weight; tiny negatives from 1 - cosine round up to 0
+    clipped = np.where(is_finite, np.maximum(distances, 0.0), 0.0)
+    positive_count = (is_finite & (clipped > 0)).sum(axis=0, keepdims=True)
+    positive_mean = clipped.sum(axis=0, keepdims=True) / np.maximum(positive_count, 1)
+    epsilon = np.maximum(
+        _INVERSE_DISTANCE_RELATIVE_EPS * positive_mean, _INVERSE_DISTANCE_ABSOLUTE_EPS
+    )
+    weights = np.where(is_finite, 1.0 / (clipped + epsilon), 0.0)
+    return np.where(weights.sum(axis=0, keepdims=True) > 0, weights, 1.0)
+
+
 def looped_motif(
     Xa,
     Xb,
@@ -1281,8 +1314,12 @@ def looped_motif(
         # Build a KDTree for Xb
         tree = KDTree(Xa, leafsize=14)
         # Query the KDTree to find k nearest neighbors for each point in Xa
+        # k beyond the number of rows would return out-of-range indices (and fail in y[idx])
+        k = min(k, Xa.shape[0])
         A, idx = tree.query(Xb, k=k)
         idx = idx.flatten()
+        # A is (1, k) distances to the Xa rows in idx, so it is aligned with idx directly
+        neighbour_distances = A.reshape(-1)
     else:
         A = cdist(Xa, Xb, metric=distance_metric)
         # lowest values
@@ -1295,12 +1332,12 @@ def looped_motif(
             # argpartition's kth must be a valid index, so k == len(A) raises
             kth = min(k, A.shape[0] - 1)
             idx = np.argpartition(A, kth, axis=0)[:k].flatten()
+        # cdist is (rows of Xa, 1 query row), so row lookups by idx pick the distances
+        neighbour_distances = A[idx].reshape(-1)
     # distances for weighted mean
     results = y[idx]
     if point_method == "weighted_mean":
-        weights = A[idx].flatten()
-        if weights.sum() == 0:
-            weights = None
+        weights = inverse_distance_weights(neighbour_distances)
         forecast = np.average(results, axis=0, weights=weights)
     elif point_method == "mean":
         forecast = np.nanmean(results, axis=0)
@@ -2338,9 +2375,8 @@ class SectionalMotif(ModelObject):
             results = results[:, :, : use_df.shape[1]]
         # now aggregate results into point and bound forecasts
         if point_method == "weighted_mean":
-            weights = res_sum[res_idx].flatten()
-            if weights.sum() == 0:
-                weights = None
+            # res_sum is a summed cdist distance per window (lower = more similar)
+            weights = inverse_distance_weights(res_sum[res_idx].flatten())
             forecast = np.average(results, axis=0, weights=weights)
         elif point_method == "mean":
             forecast = np.nanmean(results, axis=0)
@@ -3005,7 +3041,8 @@ class MetricMotif(ModelObject):
         results = np.moveaxis(
             np.take_along_axis(
                 wind_arr[..., None],
-                test.reshape(forecast_length, min_idx.shape[1], k),
+                # test is (forecast_length, k, series); a plain reshape scrambles neighbours
+                np.transpose(test, (0, 2, 1)),
                 axis=0,
             ),
             2,
@@ -3014,9 +3051,10 @@ class MetricMotif(ModelObject):
 
         # now aggregate results into point and bound forecasts
         if point_method == "weighted_mean":
-            weights = scores[min_idx].sum(axis=1)
-            if weights.sum() == 0:
-                weights = None
+            # scores is (num_windows, num_series) distance; take each neighbour's own score per series.
+            # (scores[min_idx] instead gives (k, series, series) and sums the wrong entries)
+            neighbour_distances = np.take_along_axis(scores, min_idx, axis=0)
+            weights = inverse_distance_weights(neighbour_distances)
             forecast = np.average(
                 results,
                 axis=0,
@@ -3273,9 +3311,18 @@ class SeasonalityMotif(ModelObject):
 
         # now aggregate results into point and bound forecasts
         if point_method == "weighted_mean":
-            weights = scores[test[0] - window_size].sum(axis=1)
-            if weights.sum() == 0:
-                weights = None
+            if self.independent:
+                # scores is (history_row, future_step) and test is (future_step, k) of history rows,
+                # so each neighbour's distance is scores[test[t, j], t]
+                future_steps = np.arange(test.shape[0])[:, None]
+                neighbour_distances = scores[test, future_steps].T
+                weights = inverse_distance_weights(neighbour_distances)
+                weights = np.broadcast_to(weights[:, :, None], results.shape)
+            else:
+                # window scores are (window_start, feature); test[0] - window_size gives the starts,
+                # and the summed distance over features is the per-neighbour distance
+                neighbour_distances = scores[test[0] - window_size].sum(axis=1)
+                weights = inverse_distance_weights(neighbour_distances)
             forecast = np.average(results, axis=0, weights=weights)
         elif point_method == "mean":
             forecast = np.nanmean(results, axis=0)
@@ -3647,9 +3694,9 @@ class BallTreeMultivariateMotif(ModelObject):
 
         # now aggregate results into point and bound forecasts
         if self.point_method == "weighted_mean":
-            weights = np.repeat(A.T[..., np.newaxis, :], forecast_length, axis=1)
-            if weights.sum() == 0:
-                weights = None
+            # A is (series, k) query distances; per-series columns are normalised independently
+            weights = inverse_distance_weights(A.T)
+            weights = np.repeat(weights[..., np.newaxis, :], forecast_length, axis=1)
             forecast = np.average(self.result_windows, axis=0, weights=weights)
         elif self.point_method == "mean":
             forecast = np.nanmean(self.result_windows, axis=0)
@@ -5464,9 +5511,9 @@ class BallTreeRegressionMotif(ModelObject):
 
         # now aggregate results into point and bound forecasts
         if self.point_method == "weighted_mean":
-            weights = np.repeat(A.T[..., np.newaxis, :], forecast_length, axis=1)
-            if weights.sum() == 0:
-                weights = None
+            # A is (series, k) query distances; per-series columns are normalised independently
+            weights = inverse_distance_weights(A.T)
+            weights = np.repeat(weights[..., np.newaxis, :], forecast_length, axis=1)
             forecast = np.average(self.result_windows, axis=0, weights=weights)
         elif self.point_method == "mean":
             forecast = np.nanmean(self.result_windows, axis=0)

@@ -806,7 +806,9 @@ def _compute_anchor_positions(DTindex, scheme_key):
         count=len(segment_indices),
     )
 
-    dt_int = DTindex.view('i8')
+    # cast to ns explicitly: .view('i8') is in the index's own unit (pandas 3 often uses us),
+    # while start_int/end_int from Timestamp.value are always ns
+    dt_int = DTindex.values.astype('datetime64[ns]').astype(np.int64)
     durations = end_int - start_int
     time_from_start = dt_int - start_int
 
@@ -884,7 +886,8 @@ def anchored_segment_fourier_features(DTindex, method: str):
     # hourly gating when grains are hourly or faster
     include_hour = False
     if len(DTindex) > 1:
-        diffs = np.diff(DTindex.asi8) / 1e9
+        # Timedelta-based seconds are unit-independent (asi8 is ns or us depending on pandas dtype)
+        diffs = np.diff(DTindex.values) / np.timedelta64(1, 's')
         if diffs.size > 0:
             delta = float(np.median(np.abs(diffs)))
             include_hour = delta <= 3600 + 1e-6

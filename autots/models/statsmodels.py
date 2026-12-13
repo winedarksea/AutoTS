@@ -191,47 +191,71 @@ class GLS(ModelObject):
         }
 
 
-def glm_forecast_by_column(current_series, X, Xf, args):
-    """Run one series of GLM and return prediction."""
-    series_name = current_series.name
-    family = args['family']
-    verbose = args['verbose']
-    # with warnings.catch_warnings():
-    #     warnings.simplefilter("ignore", category='RuntimeWarning')
-    if str(family).lower() == 'poisson':
+def glm_family_instance(family):
+    """Map a family name to a statsmodels family object.
+
+    Returns None for Gaussian (and any unknown name), which statsmodels treats as its default.
+    """
+    name = str(family).lower()
+    if name == 'poisson':
         from statsmodels.genmod.families.family import Poisson
 
-        model = SM_GLM(
-            current_series.to_numpy(), X, family=Poisson(), missing='drop'
-        ).fit(disp=verbose)
-    elif str(family).lower() == 'binomial':
+        return Poisson()
+    if name == 'binomial':
         from statsmodels.genmod.families.family import Binomial
 
-        model = SM_GLM(
-            current_series.to_numpy(), X, family=Binomial(), missing='drop'
-        ).fit(disp=verbose)
-    elif str(family).lower() == 'negativebinomial':
+        return Binomial()
+    if name == 'negativebinomial':
         from statsmodels.genmod.families.family import NegativeBinomial
 
-        model = SM_GLM(
-            current_series.to_numpy(), X, family=NegativeBinomial(), missing='drop'
-        ).fit(disp=verbose)
-    elif str(family).lower() == 'tweedie':
+        return NegativeBinomial()
+    if name == 'tweedie':
         from statsmodels.genmod.families.family import Tweedie
 
-        model = SM_GLM(
-            current_series.to_numpy(), X, family=Tweedie(), missing='drop'
-        ).fit(disp=verbose)
-    elif str(family).lower() == 'gamma':
+        return Tweedie()
+    if name == 'gamma':
         from statsmodels.genmod.families.family import Gamma
 
-        model = SM_GLM(
-            current_series.to_numpy(), X, family=Gamma(), missing='drop'
-        ).fit(disp=verbose)
+        return Gamma()
+    return None
+
+
+# statsmodels raises PerfectSeparationError (not a ValueError subclass) on separable binomial/poisson fits
+try:
+    from statsmodels.tools.sm_exceptions import PerfectSeparationError
+except Exception:
+    PerfectSeparationError = ValueError
+
+
+def glm_forecast_by_column(current_series, X, Xf, args):
+    """Run one series of GLM and return prediction.
+
+    Failures are isolated to the series: a column that cannot be fit gets a NaN forecast
+    so the rest of the batch still forecasts. A constant series is forecast directly as its
+    constant, because statsmodels' first deviance guess is NaN for a zero-variance target.
+    """
+    series_name = current_series.name
+    family = args['family']
+    # GLM.fit collapses verbose to a bool (original verbose > 1 becomes True)
+    verbose = args['verbose']
+    values = current_series.to_numpy(dtype=float)
+    finite_values = values[np.isfinite(values)]
+    if finite_values.size > 0 and finite_values.min() == finite_values.max():
+        Pred = np.full(len(Xf), finite_values[0])
     else:
-        family = 'Gaussian'
-        model = SM_GLM(current_series.to_numpy(), X, missing='drop').fit(disp=verbose)
-    Pred = model.predict((Xf))
+        try:
+            model = SM_GLM(
+                values, X, family=glm_family_instance(family), missing='drop'
+            ).fit(disp=verbose)
+            Pred = model.predict(Xf)
+        except (ValueError, FloatingPointError, PerfectSeparationError) as error:
+            # ValueError also covers numpy LinAlgError
+            if verbose:
+                print(
+                    f"GLM failed for series {series_name} with family {family}, "
+                    f"returning NaN forecast: {error}"
+                )
+            Pred = np.full(len(Xf), np.nan)
     Pred = pd.Series(Pred)
     Pred.name = series_name
     return Pred
@@ -486,6 +510,39 @@ class GLM(ModelObject):
         }
 
 
+def ets_degrade_args_for_series(current_series, args):
+    """Return a per-series copy of ETS args, degraded where the series cannot support the configured model.
+
+    Why: statsmodels cannot fit a seasonal model with fewer than two full cycles, and
+    multiplicative components are undefined for values <= 0. Fitting those anyway fails,
+    and the per-series failure fallback then returns zeros. Degrading first keeps a real
+    forecast. Other columns keep the configured model because each gets its own copy.
+    """
+    series_args = dict(args)
+    values = current_series.to_numpy(dtype=float)
+    non_nan_count = int(np.count_nonzero(~np.isnan(values)))
+    reasons = []
+    seasonal_periods = args['seasonal_periods']
+    if (
+        args['seasonal'] is not None
+        and seasonal_periods is not None
+        and non_nan_count < 2 * seasonal_periods
+    ):
+        series_args['seasonal'] = None
+        series_args['seasonal_periods'] = None
+        reasons.append(
+            f"seasonal removed, {non_nan_count} observations < 2 * {seasonal_periods}"
+        )
+    if np.any(values <= 0):
+        for component in ['trend', 'seasonal']:
+            if series_args[component] == 'multiplicative':
+                series_args[component] = 'additive'
+                reasons.append(f"{component} multiplicative -> additive, values <= 0")
+    if reasons and args['verbose'] > 1:
+        print(f"ETS degraded for series {current_series.name}: {'; '.join(reasons)}")
+    return series_args
+
+
 class ETS(ModelObject):
     """Exponential Smoothing from Statsmodels
 
@@ -594,6 +651,7 @@ class ETS(ModelObject):
         def ets_forecast_by_column(current_series, args, test_index):
             """Run one series of ETS and return prediction."""
             series_name = current_series.name
+            args = ets_degrade_args_for_series(current_series, args)
             with warnings.catch_warnings():
                 if args['verbose'] < 2:
                     warnings.simplefilter("ignore")

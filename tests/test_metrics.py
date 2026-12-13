@@ -116,14 +116,14 @@ class TestMetrics(unittest.TestCase):
                 3.333,
                 1.240,
                 0.513,  # spl, central pinball at q0.05/q0.95
-                0.467,
-                0.467,
+                0.7,
+                0.7,
                 3.333,
-                0.533,
-                1.509,
+                0.8,
+                1.764,
                 1.250,
-                4.934,
-                1.778,
+                7.402,
+                2.667,
                 2.699,
                 0.267,
                 0.8,
@@ -156,8 +156,8 @@ class TestMetrics(unittest.TestCase):
                 "custom",
             ],
         )
-        # metrics NaN on the all-NaN series 'c' average over the series that have
-        # them (weights 10 + 1), not all 12 weight, which deflated them by 11/12
+        # metrics are NaN (not 0) on the all-NaN series 'c', so averages cover only
+        # a and b (weights 10 + 1, not all 12, which deflated them by 11/12)
         known_avg_metrics_weighted = pd.Series(
             [
                 7.273,
@@ -172,14 +172,14 @@ class TestMetrics(unittest.TestCase):
                 0.833,
                 0.225,
                 0.643,  # spl
-                0.567,
-                0.717,
+                0.618,
+                0.782,
                 0.833,
-                0.883,
-                1.127,
+                0.964,
+                1.139,
                 0.227,
-                1.234,
-                0.444,
+                1.346,
+                0.485,
                 3.156,
                 0.048,
                 0.145,

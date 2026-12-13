@@ -47,7 +47,11 @@ def nan_percentile(in_arr, q, method="linear", axis=0, errors="raise"):
             raise ValueError("input not supported by internal percentile function")
     # valid (non NaN) observations along the first axis
     valid_obs = np.sum(np.isfinite(arr), axis=0)
-    # replace NaN with maximum
+    # all-NaN columns have no valid observations; their result is masked to NaN below.
+    # the rank math uses max(valid_obs, 1) so their (ignored) positions stay in bounds.
+    all_nan_column_mask = valid_obs == 0
+    rank_valid_obs = np.maximum(valid_obs, 1)
+    # replace NaN with maximum (global, so it sorts after every valid value in every column)
     max_val = np.nanmax(arr)
     arr = np.where(np.isnan(arr), max_val, arr)
     # sort in place on the new array - former NaNs will move to the end
@@ -71,7 +75,7 @@ def nan_percentile(in_arr, q, method="linear", axis=0, errors="raise"):
     for i in range(len(qs)):
         quant = qs[i]
         # desired position as well as floor and ceiling of it
-        k_arr = (valid_obs - 1) * (quant / 100.0)
+        k_arr = (rank_valid_obs - 1) * (quant / 100.0)
         f_arr = np.floor(k_arr).astype(np.int32)
         c_arr = np.ceil(k_arr).astype(np.int32)
         fc_equal_k_mask = f_arr == c_arr
@@ -98,6 +102,7 @@ def nan_percentile(in_arr, q, method="linear", axis=0, errors="raise"):
             quant_arr = _zvalue_from_index(arr=arr, ind=f_arr)
         else:
             raise ValueError("interpolation method not supported")
+        quant_arr = np.where(all_nan_column_mask, np.nan, quant_arr)
 
         if flag_2d:
             result.append(quant_arr[0])
@@ -122,9 +127,17 @@ def nan_quantile(arr, q, method="linear", axis=0, errors="raise"):
 
 
 def trimmed_mean(data, percent, axis=0):
-    limit = int(np.ceil(percent * data.shape[axis]))
+    """Mean after trimming ceil(percent * n) samples from each end along axis.
+
+    The trim is capped at (n - 1) // 2 so at least one sample survives: small n
+    (e.g. n=3 at 40%) would otherwise trim everything and return NaN. Results
+    are unchanged wherever the uncapped trim left samples.
+    """
+    data = np.asarray(data, dtype=float)
+    count = data.shape[axis]
+    limit = min(int(np.ceil(percent * count)), (count - 1) // 2)
     sorted_data = np.sort(data, axis=axis)
     trimmed = sorted_data.take(
-        indices=range(limit, data.shape[axis] - limit), axis=axis
+        indices=range(limit, count - limit), axis=axis
     )
     return np.mean(trimmed, axis=axis)

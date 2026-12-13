@@ -350,6 +350,23 @@ df_interpolate = {
 df_interpolate_full = list(df_interpolate.keys())
 
 
+def _impute_live_columns_sklearn(df, make_imputer):
+    """Run a sklearn imputer on the columns that have data, returning NaN for all-NaN columns.
+
+    Why not keep_empty_features=True: sklearn fills a kept all-NaN column with 0, and that
+    constant column then feeds every other column's regression (ExtraTrees outputs shifted
+    by ~0.6 in testing). Excluding dead columns from the fit keeps the live series unaffected.
+    """
+    all_nan_mask = df.isna().all(axis=0).to_numpy()
+    live_mask = ~all_nan_mask
+    result = pd.DataFrame(np.nan, index=df.index, columns=df.columns, dtype=float)
+    if live_mask.any():
+        result.iloc[:, live_mask] = make_imputer().fit_transform(
+            df.iloc[:, live_mask]
+        )
+    return result
+
+
 def FillNA(df, method: str = 'ffill', window: int = 10):
     """Fill NA values using different methods.
 
@@ -416,41 +433,24 @@ def FillNA(df, method: str = 'ffill', window: int = 10):
         return df
 
     elif method == 'IterativeImputer':
-        cols = df.columns
-        indx = df.index
-
-        df = IterativeImputer(random_state=0, max_iter=100).fit_transform(df)
-        if not isinstance(df, pd.DataFrame):
-            df = pd.DataFrame(df)
-            df.index = indx
-            df.columns = cols
-        return df
+        return _impute_live_columns_sklearn(
+            df, lambda: IterativeImputer(random_state=0, max_iter=100)
+        )
 
     elif method == 'IterativeImputerExtraTrees':
-        cols = df.columns
-        indx = df.index
-
-        df_local = IterativeImputer(
-            ExtraTreesRegressor(n_estimators=10, random_state=0),
-            random_state=0,
-            max_iter=100,
-        ).fit_transform(df)
-        if not isinstance(df_local, pd.DataFrame):
-            df_local = pd.DataFrame(df_local)
-            df_local.index = indx
-            df_local.columns = cols
-        return df_local
+        return _impute_live_columns_sklearn(
+            df,
+            lambda: IterativeImputer(
+                ExtraTreesRegressor(n_estimators=10, random_state=0),
+                random_state=0,
+                max_iter=100,
+            ),
+        )
 
     elif method == 'KNNImputer':
-        cols = df.columns
-        indx = df.index
-
-        df_knn = KNNImputer(n_neighbors=5).fit_transform(df)
-        if not isinstance(df_knn, pd.DataFrame):
-            df_knn = pd.DataFrame(df_knn)
-            df_knn.index = indx
-            df_knn.columns = cols
-        return df_knn
+        return _impute_live_columns_sklearn(
+            df, lambda: KNNImputer(n_neighbors=5)
+        )
 
     elif method == 'SeasonalityMotifImputer':
         # Use SimpleSeasonalityMotifImputer to avoid memory explosion
