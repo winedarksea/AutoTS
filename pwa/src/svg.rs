@@ -13,6 +13,7 @@ use crate::chart_scale::{
     finite_min_max, finite_min_max_with_smallest_nonzero, YScale, YScaleMode,
 };
 use crate::dates::{fmt_tick, spans_calendar_years, Granularity};
+use crate::svg_edit_overlay::{render_edit_overlay, EditOverlay};
 
 pub const VB_W: f64 = 920.0;
 pub const VB_H: f64 = 340.0;
@@ -33,6 +34,8 @@ pub struct ChartSeries<'a> {
     pub upper: Option<&'a [f64]>,
     pub lower: Option<&'a [f64]>,
     pub color_idx: usize,
+    /// Draw the forecast portion heavier (the series open in the editor).
+    pub emphasized: bool,
 }
 
 impl ChartSeries<'_> {
@@ -341,6 +344,8 @@ pub fn legend_glyph(kind: FeatureKind) -> String {
 /// - `y_scale_mode`: Linear / Log share one axis over everything visible;
 ///   Independent stretches each series to its own visible range (with 2+
 ///   series; a single series renders as Linear since the two are identical).
+/// - `edit_overlay` draws ghosts/markers for edited forecast points; their
+///   original values join the y range so a ghost is never clipped.
 #[allow(clippy::too_many_arguments)]
 pub fn line_chart_ex(
     series: &[ChartSeries<'_>],
@@ -352,6 +357,7 @@ pub fn line_chart_ex(
     enabled: FeatureKindSet,
     gran: Granularity,
     y_scale_mode: YScaleMode,
+    edit_overlay: Option<&EditOverlay>,
 ) -> ChartOutput {
     let empty_geom = ChartGeom {
         base_idx: 0,
@@ -389,9 +395,11 @@ pub fn line_chart_ex(
         up: Vec<(f64, f64)>,
         lo: Vec<(f64, f64)>,
         color: String,
+        emphasized: bool,
+        ghost_originals: Vec<f64>,
     }
     let mut wins: Vec<Win> = Vec::with_capacity(series.len());
-    for s in series {
+    for (position, s) in series.iter().enumerate() {
         let mut hist = Vec::new();
         for i in a..=b.min(n_history.saturating_sub(1)) {
             if i < n_history && i < s.h.len() {
@@ -425,12 +433,22 @@ pub fn line_chart_ex(
                 }
             }
         }
+        let ghost_originals = edit_overlay
+            .map(|overlay| {
+                overlay.originals_for_scale(position, |row| {
+                    let abs = n_history + row;
+                    abs >= a && abs <= b
+                })
+            })
+            .unwrap_or_default();
         wins.push(Win {
             hist,
             fc,
             up,
             lo,
             color: s.color(),
+            emphasized: s.emphasized,
+            ghost_originals,
         });
     }
 
@@ -439,6 +457,7 @@ pub fn line_chart_ex(
         let mut out = vec![
             w.hist.iter().map(|p| p.1).collect::<Vec<f64>>(),
             w.fc.iter().map(|p| p.1).collect(),
+            w.ghost_originals.clone(),
         ];
         if show_bands {
             out.push(w.up.iter().map(|p| p.1).collect());
@@ -627,11 +646,27 @@ pub fn line_chart_ex(
             let d = path_from(&w.fc, xstep, scale);
             svg.push_str(&format!(
                 "<path d=\"{d}\" fill=\"none\" stroke=\"{}\" \
-                 stroke-width=\"2.5\" stroke-dasharray=\"7 3\" \
+                 stroke-width=\"{}\" stroke-dasharray=\"7 3\" \
                  stroke-linecap=\"round\" stroke-linejoin=\"round\"/>",
-                w.color
+                w.color,
+                if w.emphasized { "3.5" } else { "2.5" }
             ));
         }
+    }
+
+    // Edit ghosts/markers over the forecast lines, under feature glyphs.
+    if let Some(overlay) = edit_overlay {
+        let x_of_row = |row: usize| {
+            let abs = n_history + row;
+            (abs >= a && abs <= b).then(|| PAD_L + (abs - a) as f64 * xstep)
+        };
+        let y_of = |position: usize, value: f64| {
+            scales
+                .get(position)
+                .map(|place| place.y_of(value))
+                .unwrap_or(f64::NAN)
+        };
+        svg.push_str(&render_edit_overlay(overlay, xstep, &x_of_row, &y_of));
     }
 
     // Detected-feature markers (on top of the lines).
@@ -669,6 +704,7 @@ mod tests {
             upper: None,
             lower: None,
             color_idx: 0,
+            emphasized: false,
         }
     }
 
@@ -683,6 +719,7 @@ mod tests {
             FeatureKindSet::none(),
             Granularity::Day,
             YScaleMode::Linear,
+            None,
         )
     }
 
@@ -752,6 +789,7 @@ mod tests {
             FeatureKindSet::none(),
             Granularity::Month,
             YScaleMode::Linear,
+            None,
         );
         assert!(out.svg.contains("Jan '24"));
     }
@@ -776,6 +814,7 @@ mod tests {
             FeatureKindSet::none(),
             Granularity::Day,
             YScaleMode::Linear,
+            None,
         );
         assert_eq!(out.geom.base_idx, 2);
         assert_eq!(out.geom.n_local, 3);
@@ -789,6 +828,7 @@ mod tests {
             upper: Some(&[3.5, 4.5]),
             lower: Some(&[2.5, 3.5]),
             color_idx: 0,
+            emphasized: false,
         }];
         let out = line_chart_ex(
             &series,
@@ -800,6 +840,7 @@ mod tests {
             FeatureKindSet::none(),
             Granularity::Day,
             YScaleMode::Linear,
+            None,
         );
         assert!(out.svg.contains("fill=\"var(--viz-uncertainty-fill)\""));
         assert_eq!(
@@ -836,6 +877,7 @@ mod tests {
             en,
             Granularity::Day,
             YScaleMode::Linear,
+            None,
         );
         assert!(out.svg.contains("<rect")); // anomaly square shown
         assert!(!out.svg.contains("<circle")); // holiday circle hidden
@@ -856,6 +898,7 @@ mod tests {
             FeatureKindSet::all(),
             Granularity::Day,
             mode,
+            None,
         )
     }
 
@@ -950,6 +993,62 @@ mod tests {
         assert!(out.svg.contains(">0</text>"));
         let (peak_y, _) = path_y_extent(&out.svg, "var(--viz-s0)");
         assert!(peak_y >= PAD_T + 4.0, "peak at {peak_y}");
+    }
+
+    #[test]
+    fn ghost_originals_join_the_y_range_under_every_scale() {
+        use crate::svg_edit_overlay::{EditOverlay, EditOverlaySeries};
+        // Forecast edited from 1000 down to 10: the ghost (1000) must stay in view.
+        let overlay = EditOverlay {
+            series: vec![EditOverlaySeries {
+                chart_position: 0,
+                color_idx: 0,
+                originals: vec![1000.0, 1000.0],
+                displayed: vec![10.0, 1000.0],
+                edited: vec![true, false],
+                active: true,
+            }],
+            selected_row: None,
+            rendered_width_px: 920.0,
+        };
+        for mode in [YScaleMode::Linear, YScaleMode::Log, YScaleMode::Independent] {
+            let out = line_chart_ex(
+                &[
+                    s(&[10.0, 12.0], &[10.0, 1000.0]),
+                    s(&[5.0, 8.0], &[6.0, 7.0]),
+                ],
+                &[],
+                &[],
+                None,
+                false,
+                &[],
+                FeatureKindSet::none(),
+                Granularity::Day,
+                mode,
+                Some(&overlay),
+            );
+            let ghost = out.svg.split("class=\"edit-ghost\" d=\"").nth(1).unwrap();
+            let ghost = ghost.split('"').next().unwrap();
+            for cmd in ghost
+                .split(['M', 'L'])
+                .map(str::trim)
+                .filter(|c| !c.is_empty())
+            {
+                let y: f64 = cmd.split_whitespace().nth(1).unwrap().parse().unwrap();
+                assert!((PAD_T..=H - PAD_B).contains(&y), "{mode:?}: ghost y {y}");
+            }
+            assert!(out.svg.contains("edit-marker"));
+        }
+    }
+
+    #[test]
+    fn emphasized_series_draws_a_heavier_forecast_line() {
+        let mut active = s(&[1.0], &[2.0, 3.0]);
+        active.emphasized = true;
+        let out = plain(&[active], &[], &[]);
+        assert!(out
+            .svg
+            .contains("stroke-width=\"3.5\" stroke-dasharray=\"7 3\""));
     }
 
     #[test]

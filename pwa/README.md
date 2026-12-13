@@ -2,8 +2,8 @@
 
 A browser-based, beginner-friendly forecasting app for [AutoTS](../). Upload a
 spreadsheet → it auto-cleans and detects the format → see an interactive chart
-with detected features → make a fast forecast or run a search → drag sliders to
-adjust points → download the result. **Everything runs locally in your browser**
+with detected features → make a fast forecast or run a search → review and edit
+the forecast in a table or with a percent ramp → download the result. **Everything runs locally in your browser**
 (Python via Pyodide/WASM) — no server, no API key, your data never leaves the
 machine.
 
@@ -13,7 +13,7 @@ machine.
 Leptos (Rust→WASM, UI thread)  ──callTool(JSON)──►  Web Worker
   · Material Design 3 UI                              · Pyodide (Python→WASM)
   · SVG charts + accessible tables                    · numpy/pandas/scipy/…
-  · slider-based point adjustment                     · autots wheel (micropip)
+  · editable forecast table + % ramp                  · autots wheel (micropip)
                                                        · autots.mcp.pyodide_api
 ```
 
@@ -77,9 +77,14 @@ search_forecast` and prints pass/fail.
   WASM; forecasting uses a Pyodide-safe pure-Python model set
   (`autots.mcp.pyodide_api.PYODIDE_SEARCH_MODELS`) with `n_jobs=1`.
 - "Search all night" is best-effort given single-threaded WASM.
-- Point adjustment currently uses accessible range sliders (one per forecast
-  point); SVG pointer-drag is a planned enhancement. The CSV download always
-  reflects the adjusted values.
+- Forecast editing ("Edit forecast" in section IV) offers an editable table
+  (type exact values; Enter/Shift+Enter move rows, Escape reverts; per-point
+  restore) and a percent-change ramp over a date range, applied to one, the
+  visible, or all series with a live chart preview before Apply. A short click
+  on the forecast chart opens that date in the table; one level of undo covers
+  any edit or reset. Edited points show a dashed ghost of the original on the
+  chart. Dragging points on the chart is a possible later enhancement. The CSV
+  download reflects saved edits, never an unapplied preview.
 - Data exchange is JSON today; the worker boundary is designed so Arrow IPC
   (polars ↔ pyarrow) can replace it later without UI changes.
 - Spreadsheet upload supports `.xlsx`; legacy `.xls` files must be saved as

@@ -1,7 +1,7 @@
 /* Material Design 3 tokens + components for the AutoTS PWA.
    A focused subset of MD3: color roles, typography scale, shape, elevation,
    and the handful of components the app uses (top app bar, cards, buttons,
-   text fields, segmented tabs, sliders). */
+   text fields, segmented tabs, editable tables). */
 
 /* Self-hosted fonts (offline-capable PWA): Inter for all UI/body, Cinzel for
    the classical wordmark and rare hero headings. Subsetted woff2 in fonts/. */
@@ -698,9 +698,78 @@ table.md-table th, table.md-table td { padding: 6px 10px; text-align: right; bor
 table.md-table th:first-child, table.md-table td:first-child { text-align: left; }
 table.md-table thead th { position: sticky; top: 0; background: var(--md-surface-container-high); }
 
-/* Adjustment sliders */
-.md-adjust-row { display: grid; grid-template-columns: 120px 1fr 90px; gap: 12px; align-items: center; padding: 4px 0; }
-.md-adjust-row input[type="range"] { width: 100%; accent-color: var(--md-primary); }
+/* Forecast editor (section IV): expander, picker, editable table, ramp panel.
+   Edited state uses the bronze tertiary role, matching the chart's ghost line. */
+.md-edit summary { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
+.md-edit-count-chip {
+  padding: 2px 10px; border-radius: 999px; font-size: .78rem; font-weight: 500;
+  background: var(--md-tertiary-container); color: var(--md-on-tertiary-container);
+}
+.md-edit-body { display: flex; flex-direction: column; gap: 10px; padding-top: 4px; }
+.md-edit-toolbar { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px; }
+.md-edit-inline-field { display: flex; flex-direction: column; gap: 4px; }
+.md-edit-inline-field select,
+.md-edit-inline-field input {
+  font: inherit; font-size: .9rem; padding: 8px 10px; min-width: 0;
+  border: 1px solid var(--md-outline-variant); border-radius: var(--md-shape-sm);
+  background: var(--md-surface); color: var(--md-on-surface);
+}
+.md-edit-inline-field input:disabled { opacity: .45; }
+.md-edit-inline-field select:focus,
+.md-edit-inline-field input:focus { outline: 2px solid var(--md-primary); border-color: var(--md-primary); }
+.md-edit-series-picker select { max-width: 260px; }
+.md-edit-picker-row { display: inline-flex; align-items: center; gap: 8px; }
+.md-edit-message:empty { display: none; }
+.md-edit-message { margin: 0; color: var(--md-error); font-size: .85rem; }
+
+.md-edit-table-wrap {
+  max-height: 320px; overflow: auto; border-radius: var(--md-shape-sm);
+  border: 1px solid var(--md-outline-variant);
+}
+table.md-edit-table td { padding: 3px 10px; vertical-align: middle; }
+table.md-edit-table td:first-child { white-space: nowrap; }
+.md-edit-original { color: var(--md-on-surface-variant); font-variant-numeric: tabular-nums; }
+.md-edit-input {
+  width: 100%; min-width: 80px; max-width: 140px; text-align: right;
+  font: inherit; font-variant-numeric: tabular-nums; padding: 5px 8px;
+  border: 1px solid var(--md-outline-variant); border-radius: var(--md-shape-sm);
+  background: var(--md-surface); color: var(--md-on-surface);
+}
+.md-edit-input:focus { outline: 2px solid var(--md-primary); border-color: var(--md-primary); }
+tr.md-edit-row-edited td { background: color-mix(in srgb, var(--md-tertiary-container) 55%, transparent); }
+tr.md-edit-row-edited .md-edit-input { border-color: var(--md-tertiary); }
+tr.md-edit-row-selected td:first-child { box-shadow: inset 3px 0 0 var(--md-primary); }
+.md-edit-only-edited tr.md-edit-row:not(.md-edit-row-edited) { display: none; }
+.md-edit-restore { padding: 4px 10px; font-size: .8rem; }
+
+.md-edit-ramp {
+  display: grid; gap: 12px;
+  grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
+}
+.md-edit-summary p { margin: 2px 0; font-size: .88rem; }
+.md-edit-summary-head { font-weight: 500; }
+.md-edit-error { color: var(--md-error); }
+.md-edit-note { align-self: center; font-size: .82rem; color: var(--md-on-surface-variant); }
+
+/* Chart: edited legend swatch (bronze dashed = original under an edit) + preview chip */
+.md-chart-legend i.edited {
+  background: repeating-linear-gradient(
+    to right,
+    var(--md-tertiary) 0, var(--md-tertiary) 3px,
+    transparent 3px, transparent 6px
+  );
+}
+.md-preview-chip {
+  padding: 3px 10px; border-radius: 999px; font-size: .78rem; font-weight: 600;
+  letter-spacing: .03em; border: 1.5px solid var(--md-tertiary);
+  color: var(--md-tertiary); background: var(--md-surface);
+}
+
+@media (max-width: 420px) {
+  .md-edit-col-delta { display: none; }
+  table.md-edit-table td { padding: 3px 6px; }
+  .md-edit-series-picker select { max-width: 200px; }
+}
 
 /* Responsive session status: fixed bottom sheet by default, sticky rail on wide screens. */
 .md-session-panel {

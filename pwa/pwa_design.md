@@ -4,13 +4,17 @@ Design language: Material Design 3 (skill https://github.com/hamen/material-3-sk
 Proposed infrastructure: Rust frontend (perhaps Leptos), Pyodide backend.
 Proposed data flow: Rust (polars) <-> arrow <-> Python pandas (pyodide)
 
-The basic app is going to consist of data upload. After data upload, the feature detector is run and the user is shown their uploaded data as an interactive line graph including feature detector labels. Users can select making a forecast (which uses the fast feature detector forecast) or a do forecast search button which uses the main AutoTS search. Users should be able to expand and input parameters, but are not shown many by default until they expand the options. Once the forecast is made, users can view it, drag each data point to adjust it, then download the data (reflecting adjustments, if used).
+The basic app is going to consist of data upload. After data upload, the feature detector is run and the user is shown their uploaded data as an interactive line graph including feature detector labels. Users can select making a forecast (which uses the fast feature detector forecast) or a do forecast search button which uses the main AutoTS search. Users should be able to expand and input parameters, but are not shown many by default until they expand the options. Once the forecast is made, users can view it, edit points (an editable table, or a percent-change ramp across dates and series), then download the data (reflecting adjustments, if used). Dragging points directly on the chart remains a possible later enhancement.
 
 ## Implemented UI requirements:
 	Data preview and download are available as soon as cleaned data is loaded. Feature detection is optional enrichment; detector failures are shown inline and do not suppress the data plot.
 	Forecast plots distinguish actuals from forecast values and let users choose how many recent actual periods to display.
 	Cached objects are summarized with one row per object, with full metadata available in expandable details.
-	Forecast point adjustments are collapsed by default until the adjustment UI is redesigned.
+	Forecast editing is collapsed by default ("Edit forecast"); Download, Undo and Reset stay outside it so non-editors keep one-click download.
+	Points mode is an editable table for one visible series (Date | Original | Forecast | Δ% | Restore) with jump-to-date and an edited-only filter; a short chart click selects that date. It doubles as a second, accessible way to review forecast values.
+	Percent-ramp mode applies a linear % change from the original forecast across a date range to this / visible / all series, with a summary and chart preview before Apply.
+	Every edit goes through one commit path (single redraw, one-level undo, save to the active forecast artifact); loading a forecast never writes.
+	The editor follows the chart: it only offers series visible on the chart, matched to forecast columns by name.
 	Loaded data and adjusted forecasts can both be downloaded as wide CSV files.
 
 The long term goal is to include more pages and features in the app, all of the current MCP functions and more. So the design should be extensible.

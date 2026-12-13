@@ -67,6 +67,37 @@ impl WideData {
     }
 }
 
+/// One series drawn on a chart. Position in the `visible_series_links` list is
+/// the chart position; `history_index` is also the palette color index.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChartSeriesLink {
+    pub history_index: usize,
+    /// Forecast column with the same name; `None` draws history only.
+    pub forecast_index: Option<usize>,
+    pub name: String,
+}
+
+/// The single history→forecast mapping shared by the chart, tooltip, editor
+/// picker, edit overlay and ramp scope. Matches by name only: a positional
+/// fallback could draw (or edit) one series' forecast under another's name.
+pub fn visible_series_links(
+    history: &WideData,
+    forecast: Option<&WideData>,
+    selection: &[bool],
+) -> Vec<ChartSeriesLink> {
+    history
+        .series
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| selection.get(*index).copied().unwrap_or(false))
+        .map(|(history_index, series)| ChartSeriesLink {
+            history_index,
+            forecast_index: forecast.and_then(|fc| fc.index_of(&series.name)),
+            name: series.name.clone(),
+        })
+        .collect()
+}
+
 /// RFC4180: wrap a field in double-quotes if it contains comma, quote, or newline.
 fn csv_field(s: &str) -> String {
     if s.contains([',', '"', '\n', '\r']) {
@@ -251,9 +282,44 @@ pub fn effective_bound_values(
 mod tests {
     use super::{
         effective_bound_values, forecast_to_csv, forecast_with_bounds_to_long_csv,
-        model_params_to_template_csv, wide_data_to_csv, SeriesData, WideData,
+        model_params_to_template_csv, visible_series_links, wide_data_to_csv, SeriesData, WideData,
     };
     use serde_json::json;
+
+    fn named(names: &[&str]) -> WideData {
+        WideData {
+            datetime: vec!["2026-01-01".into()],
+            series: names
+                .iter()
+                .map(|name| SeriesData {
+                    name: name.to_string(),
+                    values: vec![1.0],
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn series_links_match_by_name_without_positional_fallback() {
+        let history = named(&["a", "b", "c"]);
+        let forecast = named(&["a", "c"]);
+        let links = visible_series_links(&history, Some(&forecast), &[true, true, true]);
+        let mapped: Vec<(usize, Option<usize>)> = links
+            .iter()
+            .map(|link| (link.history_index, link.forecast_index))
+            .collect();
+        // "b" has no forecast: history only, never forecast column 1 ("c").
+        assert_eq!(mapped, vec![(0, Some(0)), (1, None), (2, Some(1))]);
+    }
+
+    #[test]
+    fn series_links_follow_selection_and_allow_zero_visible() {
+        let history = named(&["a", "b"]);
+        let links = visible_series_links(&history, None, &[false, true]);
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].name, "b");
+        assert!(visible_series_links(&history, None, &[false, false]).is_empty());
+    }
 
     fn example_data() -> WideData {
         WideData {

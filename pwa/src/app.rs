@@ -11,24 +11,26 @@ use serde_json::{json, Value};
 use wasm_bindgen::{JsCast, JsValue};
 
 use crate::cache_view::{durable_cache_summary, storage_usage_view};
+use crate::chart_features::{date_index_map, feature_kinds_at_index, markers_for_series};
 use crate::chart_scale::YScaleMode;
 use crate::client::{
     call_tool, cancel_forecast, init_runtime, install_app, set_install_handler,
     set_lifecycle_handler, set_progress_handler,
 };
 use crate::dates::{date_span_days, fmt_date, infer_granularity};
+use crate::forecast_chart::{forecast_chart_output, ForecastChartInputs};
+use crate::forecast_edit_state::ForecastEditState;
+use crate::forecast_editor::forecast_editor;
+use crate::forecast_edits::{displayed_value, overrides_shaped_for, parse_saved_overrides};
 use crate::job::JobState;
 use crate::model::{
-    effective_bound_values, effective_values, forecast_to_csv, forecast_with_bounds_to_long_csv,
-    WideData,
+    forecast_to_csv, forecast_with_bounds_to_long_csv, visible_series_links, WideData,
 };
 use crate::status_view::SessionStatusPanel;
 use crate::storage;
 use crate::svg::{self, ChartOutput, FeatureKind, FeatureKindSet, FeatureMarker};
 use crate::y_scale_control::y_scale_control;
 use crate::y_scale_start::starting_y_scale_mode;
-
-type Overrides = Vec<Vec<Option<f64>>>;
 
 const DEFAULT_SAMPLE_DATASET: &str = "daily";
 
@@ -59,6 +61,10 @@ struct ChartUi {
     /// Drag-select endpoints in viewBox-x while brushing a zoom region.
     drag_start: RwSignal<Option<f64>>,
     drag_cur: RwSignal<Option<f64>>,
+    /// Pointer-down client x (CSS px): click vs drag is judged on screen.
+    press_client_x: RwSignal<Option<i32>>,
+    /// Rendered chart width in CSS px (edit-marker density); 0 = unknown.
+    rendered_px: RwSignal<f64>,
 }
 
 impl ChartUi {
@@ -70,6 +76,8 @@ impl ChartUi {
             zoom: create_rw_signal(None),
             drag_start: create_rw_signal(None),
             drag_cur: create_rw_signal(None),
+            press_client_x: create_rw_signal(None),
+            rendered_px: create_rw_signal(0.0),
         }
     }
 
@@ -83,82 +91,6 @@ impl ChartUi {
 /// One tooltip row: (palette color index, series name, value at the point).
 type TtRow = (usize, String, f64);
 type ChartTooltip = (String, Vec<TtRow>, Vec<FeatureKind>);
-
-fn norm_date(s: &str) -> String {
-    s.chars().take(10).collect()
-}
-
-/// Map normalized (YYYY-MM-DD) date -> first axis index, for feature matching.
-fn date_index_map(dates: &[String]) -> HashMap<String, usize> {
-    let mut m = HashMap::new();
-    for (i, d) in dates.iter().enumerate() {
-        m.entry(norm_date(d)).or_insert(i);
-    }
-    m
-}
-
-/// Build detected-feature markers for one series by joining its feature dates to
-/// the axis. `feats` is the full `get_detected_features` response. Unmatched
-/// dates (sub-daily/irregular axes, or outside the data) are silently dropped.
-fn markers_for_series(
-    feats: &Value,
-    name: &str,
-    dmap: &HashMap<String, usize>,
-    values: &[f64],
-) -> Vec<FeatureMarker> {
-    let mut out = Vec::new();
-    let Some(sobj) = feats
-        .get("features")
-        .and_then(|f| f.get("series"))
-        .and_then(|s| s.get(name))
-    else {
-        return out;
-    };
-    for kind in FeatureKind::ALL {
-        let Some(arr) = sobj.get(kind.json_key()).and_then(|v| v.as_array()) else {
-            continue;
-        };
-        for item in arr {
-            // holiday_dates are bare strings; others are {date, ...} objects.
-            let date = item.as_str().map(|s| s.to_string()).or_else(|| {
-                item.get("date")
-                    .and_then(|d| d.as_str())
-                    .map(|s| s.to_string())
-            });
-            if let Some(date) = date {
-                if let Some(&idx) = dmap.get(&norm_date(&date)) {
-                    let value = values.get(idx).copied().unwrap_or(f64::NAN);
-                    out.push(FeatureMarker { idx, kind, value });
-                }
-            }
-        }
-    }
-    out
-}
-
-/// Return each detected feature kind once for the selected series at one axis
-/// position. This uses the same marker join as the chart, so hover labels cannot
-/// disagree with late-arriving feature markers.
-fn feature_kinds_at_index(
-    feats: &Value,
-    selected_series: &[&crate::model::SeriesData],
-    dates: &[String],
-    idx: usize,
-) -> Vec<FeatureKind> {
-    let date_indices = date_index_map(dates);
-    FeatureKind::ALL
-        .into_iter()
-        .filter(|kind| {
-            selected_series.iter().any(|series| {
-                markers_for_series(feats, &series.name, &date_indices, &series.values)
-                    .iter()
-                    .any(|marker| {
-                        marker.idx == idx && marker.kind == *kind && marker.value.is_finite()
-                    })
-            })
-        })
-        .collect()
-}
 
 /// Cursor x (in the 920-wide viewBox) for a pointer event over `node`.
 fn event_vbx(node: &NodeRef<html::Div>, client_x: i32) -> Option<f64> {
@@ -360,15 +292,38 @@ fn series_picker(
 // Async helpers (small, signal-driven; keep view handlers tiny)
 // ---------------------------------------------------------------------------
 
-/// Minimum drag distance (in viewBox-x units) to register as a zoom selection.
-const MIN_BRUSH_VBX: f64 = 8.0;
+/// A release within this many CSS px of the press is a click, further is a
+/// zoom drag. Judged in screen px: the old 8-viewBox-unit threshold was ~3 px
+/// on a phone, so tap jitter zoomed.
+const CLICK_SLOP_PX: i32 = 6;
 
 /// A chart with its pointer-interaction overlay: hover tooltip + crosshair, and
 /// drag-to-select zoom. The SVG is injected via `inner_html`; the tooltip,
 /// crosshair, and selection rectangle are signal-driven Leptos elements stacked
-/// over it. `tooltip` resolves an absolute axis index to a date + value rows.
-fn chart_block(ui: ChartUi, tooltip: Callback<usize, Option<ChartTooltip>>) -> impl IntoView {
+/// over it. `tooltip` resolves an absolute axis index to a date + value rows;
+/// `on_point_click` (if any) receives the absolute index of a short click.
+fn chart_block(
+    ui: ChartUi,
+    tooltip: Callback<usize, Option<ChartTooltip>>,
+    on_point_click: Option<Callback<usize>>,
+) -> impl IntoView {
     let node = create_node_ref::<html::Div>();
+    let measure = move || {
+        if let Some(el) = node.get_untracked() {
+            let width = el.client_width() as f64;
+            if width > 0.0 && width != ui.rendered_px.get_untracked() {
+                ui.rendered_px.set(width);
+            }
+        }
+    };
+    node.on_load(move |_| request_animation_frame(measure));
+    let resize_handle = window_event_listener(ev::resize, move |_| measure());
+    on_cleanup(move || resize_handle.remove());
+    let clear_drag = move || {
+        ui.drag_start.set(None);
+        ui.drag_cur.set(None);
+        ui.press_client_x.set(None);
+    };
 
     let crosshair = move || {
         let idx = ui.hover.get()?;
@@ -429,6 +384,7 @@ fn chart_block(ui: ChartUi, tooltip: Callback<usize, Option<ChartTooltip>>) -> i
                     if let Some(vbx) = event_vbx(&node, ev.client_x()) {
                         ui.drag_start.set(Some(vbx));
                         ui.drag_cur.set(Some(vbx));
+                        ui.press_client_x.set(Some(ev.client_x()));
                         ui.hover.set(None);
                         if let Some(el) = node.get() {
                             let _ = el.set_pointer_capture(ev.pointer_id());
@@ -443,23 +399,27 @@ fn chart_block(ui: ChartUi, tooltip: Callback<usize, Option<ChartTooltip>>) -> i
                         ui.hover.set(Some(g.index_at_vbx(vbx)));
                     }
                 }
-                on:pointerup=move |_ev: leptos::ev::PointerEvent| {
-                    if let (Some(s), Some(c)) =
-                        (ui.drag_start.get_untracked(), ui.drag_cur.get_untracked())
-                    {
-                        if (c - s).abs() >= MIN_BRUSH_VBX {
-                            if let Some(g) = ui.geom.get_untracked() {
-                                let a = g.index_at_vbx(s.min(c));
-                                let b = g.index_at_vbx(s.max(c));
-                                if b > a {
-                                    ui.zoom.set(Some((a, b)));
-                                }
+                on:pointerup=move |ev: leptos::ev::PointerEvent| {
+                    if let (Some(s), Some(c), Some(press_x), Some(g)) = (
+                        ui.drag_start.get_untracked(),
+                        ui.drag_cur.get_untracked(),
+                        ui.press_client_x.get_untracked(),
+                        ui.geom.get_untracked(),
+                    ) {
+                        if (ev.client_x() - press_x).abs() > CLICK_SLOP_PX {
+                            let a = g.index_at_vbx(s.min(c));
+                            let b = g.index_at_vbx(s.max(c));
+                            if b > a {
+                                ui.zoom.set(Some((a, b)));
                             }
+                        } else if let Some(on_click) = on_point_click {
+                            on_click.call(g.index_at_vbx(s));
                         }
                     }
-                    ui.drag_start.set(None);
-                    ui.drag_cur.set(None);
+                    clear_drag();
                 }
+                // A cancelled touch (scroll takeover, palm) neither zooms nor clicks.
+                on:pointercancel=move |_| clear_drag()
                 on:pointerleave=move |_| {
                     ui.hover.set(None);
                 }
@@ -596,7 +556,7 @@ async fn run_forecast(
     forecast: RwSignal<Option<WideData>>,
     upper: RwSignal<Option<WideData>>,
     lower: RwSignal<Option<WideData>>,
-    overrides: RwSignal<Overrides>,
+    edits: ForecastEditState,
     active_dataset_artifact_id: String,
     active_forecast_artifact_id: RwSignal<Option<String>>,
     artifacts: RwSignal<Option<Value>>,
@@ -625,17 +585,16 @@ async fn run_forecast(
             if let Some(pid) = v.get("prediction_id").and_then(|x| x.as_str()) {
                 match fetch_forecast_output_value(pid, "forecast").await {
                     Some((forecast_value, w)) => {
-                        let ov = w
-                            .series
-                            .iter()
-                            .map(|s| vec![None; s.values.len()])
-                            .collect();
+                        let ov = overrides_shaped_for(&w, Vec::new());
                         // Prediction-interval bounds for the uncertainty band.
                         let upper_result = fetch_forecast_output_value(pid, "upper_forecast").await;
                         let lower_result = fetch_forecast_output_value(pid, "lower_forecast").await;
+                        // Detach the previous forecast's artifact first: edits
+                        // made before the new one is stored must not save onto it.
+                        active_forecast_artifact_id.set(None);
                         upper.set(upper_result.as_ref().map(|(_, wide)| wide.clone()));
                         lower.set(lower_result.as_ref().map(|(_, wide)| wide.clone()));
-                        overrides.set(ov);
+                        edits.load(ov);
                         forecast.set(Some(w));
                         let model_parameters =
                             fetch_model_params(pid).await.unwrap_or_else(|_| json!({}));
@@ -647,7 +606,7 @@ async fn run_forecast(
                             upper_result.map(|(value, _)| value),
                             lower_result.map(|(value, _)| value),
                             model_parameters,
-                            json!(overrides.get_untracked()),
+                            json!(edits.overrides.get_untracked()),
                         );
                         match storage::put_artifact(
                             artifact,
@@ -662,9 +621,12 @@ async fn run_forecast(
                                         .and_then(Value::as_str)
                                         .map(str::to_string),
                                 );
+                                // Edits made while the artifact was being stored.
+                                edits.save_if_edited();
                                 reload_artifacts(artifacts, storage_summary, error).await;
                                 status.set(
-                                    "Forecast ready and saved — drag the sliders to adjust.".into(),
+                                    "Forecast ready and saved — open Edit forecast to adjust it."
+                                        .into(),
                                 );
                             }
                             Err(message) => {
@@ -720,22 +682,6 @@ fn download_csv(filename: &str, content: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn finite_range(values: &[f64]) -> (f64, f64) {
-    let mut lo = f64::INFINITY;
-    let mut hi = f64::NEG_INFINITY;
-    for &v in values {
-        if v.is_finite() {
-            lo = lo.min(v);
-            hi = hi.max(v);
-        }
-    }
-    if !lo.is_finite() || !hi.is_finite() {
-        return (0.0, 1.0);
-    }
-    let span = (hi - lo).max(1.0);
-    (lo - span, hi + span) // allow adjustment well beyond the original range
-}
-
 /// Half the browser-local time remaining until 07:00 tomorrow, in whole minutes.
 fn overnight_generation_timeout_minutes() -> i64 {
     let now = js_sys::Date::new_0();
@@ -780,12 +726,23 @@ pub fn App() -> impl IntoView {
     // Prediction-interval bounds (for the optional uncertainty band).
     let upper = create_rw_signal::<Option<WideData>>(None);
     let lower = create_rw_signal::<Option<WideData>>(None);
-    let overrides = create_rw_signal::<Overrides>(Vec::new());
     // sel_set: one bool per series in the loaded dataset (true = visible in chart).
     // Sized and reset by fetch_history when data loads.
     let sel_set = create_rw_signal::<Vec<bool>>(vec![true]);
-    // adj_sel: which single series index to show in the adjust-forecast sliders.
-    let adj_sel = create_rw_signal::<usize>(0);
+    // The one history→forecast mapping for the chart, tooltip and editor.
+    let series_links = create_memo(move |_| {
+        history.with(|h| {
+            let Some(h) = h else { return Vec::new() };
+            forecast.with(|fc| sel_set.with(|ss| visible_series_links(h, fc.as_ref(), ss)))
+        })
+    });
+    let edits = ForecastEditState::new(
+        forecast,
+        series_links,
+        active_forecast_artifact_id,
+        active_dataset_artifact_id,
+        error,
+    );
     let forecast_length = create_rw_signal::<i64>(30);
     let prediction_interval = create_rw_signal::<f64>(0.9);
     // Chart interaction state (one per chart) + shared display toggles.
@@ -897,7 +854,7 @@ pub fn App() -> impl IntoView {
         history_ui.zoom.set(None);
         forecast_ui.zoom.set(None);
         sel_set.set(vec![true]);
-        adj_sel.set(0);
+        edits.load(Vec::new());
         let id2 = id.clone();
         spawn_local(async move {
             let snapshot = call_tool(
@@ -1220,7 +1177,7 @@ pub fn App() -> impl IntoView {
             forecast,
             upper,
             lower,
-            overrides,
+            edits,
             dataset_artifact_id,
             active_forecast_artifact_id,
             cache,
@@ -1283,42 +1240,28 @@ pub fn App() -> impl IntoView {
         });
     });
 
-    let download_forecast = move |_| {
-        if let Some(fc) = forecast.get() {
-            let csv = if show_bands.get() {
-                forecast_with_bounds_to_long_csv(
-                    &fc,
-                    upper.get().as_ref(),
-                    lower.get().as_ref(),
-                    &overrides.get(),
-                )
-            } else {
-                forecast_to_csv(&fc, &overrides.get())
-            };
+    // Exports committed (saved) values only, never an unapplied ramp preview.
+    let download_forecast = Callback::new(move |_: ()| {
+        let csv = forecast.with_untracked(|fc| {
+            let fc = fc.as_ref()?;
+            Some(edits.overrides.with_untracked(|ovr| {
+                if show_bands.get_untracked() {
+                    upper.with_untracked(|up| {
+                        lower.with_untracked(|lo| {
+                            forecast_with_bounds_to_long_csv(fc, up.as_ref(), lo.as_ref(), ovr)
+                        })
+                    })
+                } else {
+                    forecast_to_csv(fc, ovr)
+                }
+            }))
+        });
+        if let Some(csv) = csv {
             if let Err(e) = download_csv("autots_forecast.csv", &csv) {
                 error.set(Some(e));
             }
         }
-    };
-
-    // True when the actively adjusted series carries a manual override.
-    let has_adjustments = move || {
-        overrides
-            .get()
-            .get(adj_sel.get())
-            .map(|col| col.iter().any(Option::is_some))
-            .unwrap_or(false)
-    };
-
-    // Restore only the actively selected series to its original values.
-    let reset_adjustments = move |_| {
-        let active_series = adj_sel.get();
-        overrides.update(|all| {
-            if let Some(series_overrides) = all.get_mut(active_series) {
-                series_overrides.fill(None);
-            }
-        });
-    };
+    });
 
     // Clears every "active" signal tied to the loaded dataset and its forecast.
     // Reused when the active dataset is deleted from the cached-data view.
@@ -1333,7 +1276,7 @@ pub fn App() -> impl IntoView {
         forecast.set(None);
         upper.set(None);
         lower.set(None);
-        overrides.set(Vec::new());
+        edits.load(Vec::new());
         history_ui.zoom.set(None);
         forecast_ui.zoom.set(None);
     });
@@ -1390,11 +1333,21 @@ pub fn App() -> impl IntoView {
                 forecast_ui.zoom.set(None);
 
                 if kind == "forecast" {
-                    forecast.set(
-                        artifact
-                            .pointer("/data/forecast")
-                            .and_then(WideData::from_json_wide),
+                    // Loading never writes: id, matrix and forecast are set
+                    // together and nothing saves until the user commits an edit.
+                    active_forecast_artifact_id.set(Some(artifact_id.clone()));
+                    let opened_forecast = artifact
+                        .pointer("/data/forecast")
+                        .and_then(WideData::from_json_wide);
+                    let saved_overrides =
+                        parse_saved_overrides(artifact.pointer("/data/overrides"));
+                    edits.load(
+                        opened_forecast
+                            .as_ref()
+                            .map(|fc| overrides_shaped_for(fc, saved_overrides))
+                            .unwrap_or_default(),
                     );
+                    forecast.set(opened_forecast);
                     upper.set(
                         artifact
                             .pointer("/data/upper")
@@ -1407,21 +1360,13 @@ pub fn App() -> impl IntoView {
                             .filter(|value| !value.is_null())
                             .and_then(WideData::from_json_wide),
                     );
-                    overrides.set(
-                        artifact
-                            .pointer("/data/overrides")
-                            .cloned()
-                            .and_then(|value| serde_json::from_value(value).ok())
-                            .unwrap_or_default(),
-                    );
-                    active_forecast_artifact_id.set(Some(artifact_id.clone()));
                     status.set("Saved forecast opened.".into());
                 } else {
+                    active_forecast_artifact_id.set(None);
                     forecast.set(None);
                     upper.set(None);
                     lower.set(None);
-                    overrides.set(Vec::new());
-                    active_forecast_artifact_id.set(None);
+                    edits.load(Vec::new());
                     status.set("Saved dataset opened.".into());
                 }
                 Ok(())
@@ -1462,11 +1407,11 @@ pub fn App() -> impl IntoView {
                     if active_dataset_deleted {
                         teardown_active.call(());
                     } else if active_forecast_deleted {
+                        active_forecast_artifact_id.set(None);
                         forecast.set(None);
                         upper.set(None);
                         lower.set(None);
-                        overrides.set(Vec::new());
-                        active_forecast_artifact_id.set(None);
+                        edits.load(Vec::new());
                     }
                     status.set(format!("Deleted {} saved artifact(s).", deleted.len()));
                     reload_artifacts(cache, storage_summary, error).await;
@@ -1476,266 +1421,231 @@ pub fn App() -> impl IntoView {
         });
     });
 
-    // Point adjustments are user artifacts too. Persist each settled signal
-    // update so a tab refresh cannot silently return to the unadjusted values.
-    create_effect(move |_| {
-        let Some(forecast_artifact_id) = active_forecast_artifact_id.get() else {
-            return;
-        };
-        let current_overrides = overrides.get();
-        spawn_local(async move {
-            if let Ok(mut artifact) = storage::get_artifact(&forecast_artifact_id).await {
-                if let Some(data) = artifact.get_mut("data").and_then(Value::as_object_mut) {
-                    data.insert("overrides".into(), json!(current_overrides));
-                    let protected = active_dataset_artifact_id
-                        .get_untracked()
-                        .into_iter()
-                        .collect::<Vec<_>>();
-                    let _ = storage::put_artifact(artifact, &protected).await;
-                }
-            }
-        });
-    });
+    // Point adjustments persist through `ForecastEditState::commit`/`undo` only;
+    // there is deliberately no save-on-change effect (see that module).
 
     // --- "Your data" chart: rebuilt whenever its inputs change. ----------
     create_effect(move |_| {
-        let Some(h) = history.get() else {
-            history_ui.svg.set(String::new());
-            history_ui.geom.set(None);
-            return;
-        };
-        let ss = sel_set.get();
         let feats = features.get();
-        let gran = infer_granularity(&h.datetime);
-        let dmap = date_index_map(&h.datetime);
         let enabled = features_on.get();
         let zoom = history_ui.zoom.get();
         let scale_mode = y_scale_mode.get();
-
-        let visible: Vec<(usize, &crate::model::SeriesData)> = h
-            .series
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| ss.get(*i).copied().unwrap_or(false))
-            .collect();
-        let series: Vec<svg::ChartSeries<'_>> = visible
-            .iter()
-            .map(|(color_idx, s)| svg::ChartSeries {
-                h: &s.values,
-                f: &[],
-                upper: None,
-                lower: None,
-                color_idx: *color_idx,
-            })
-            .collect();
-        let markers: Vec<Vec<FeatureMarker>> = visible
-            .iter()
-            .map(|(_, s)| {
-                feats
-                    .as_ref()
-                    .map(|f| markers_for_series(f, &s.name, &dmap, &s.values))
-                    .unwrap_or_default()
-            })
-            .collect();
-        let out = svg::line_chart_ex(
-            &series,
-            &h.datetime,
-            &[],
-            zoom,
-            false,
-            &markers,
-            enabled,
-            gran,
-            scale_mode,
-        );
-        history_ui.set_output(out);
+        let out = history.with(|h| {
+            let h = h.as_ref()?;
+            let links = sel_set.with(|ss| visible_series_links(h, None, ss));
+            let gran = infer_granularity(&h.datetime);
+            let dmap = date_index_map(&h.datetime);
+            let series: Vec<svg::ChartSeries<'_>> = links
+                .iter()
+                .map(|link| svg::ChartSeries {
+                    h: &h.series[link.history_index].values,
+                    f: &[],
+                    upper: None,
+                    lower: None,
+                    color_idx: link.history_index,
+                    emphasized: false,
+                })
+                .collect();
+            let markers: Vec<Vec<FeatureMarker>> = links
+                .iter()
+                .map(|link| {
+                    let values = &h.series[link.history_index].values;
+                    feats
+                        .as_ref()
+                        .map(|f| markers_for_series(f, &link.name, &dmap, values))
+                        .unwrap_or_default()
+                })
+                .collect();
+            Some(svg::line_chart_ex(
+                &series,
+                &h.datetime,
+                &[],
+                zoom,
+                false,
+                &markers,
+                enabled,
+                gran,
+                scale_mode,
+                None,
+            ))
+        });
+        match out {
+            Some(out) => history_ui.set_output(out),
+            None => {
+                history_ui.svg.set(String::new());
+                history_ui.geom.set(None);
+            }
+        }
     });
 
-    // --- forecast chart: history + forecast + optional band & markers. ----
+    // --- forecast chart: history + displayed forecast (committed edits plus
+    // any ramp preview) + optional band, feature markers and edit overlay. ---
     create_effect(move |_| {
-        let (Some(h), Some(fc)) = (history.get(), forecast.get()) else {
-            forecast_ui.svg.set(String::new());
-            forecast_ui.geom.set(None);
-            return;
-        };
-        let ss = sel_set.get();
-        let ovr = overrides.get();
         let feats = features.get();
-        let up = upper.get();
-        let lo = lower.get();
         let bands = show_bands.get();
         let enabled = features_on.get();
         let zoom = forecast_ui.zoom.get();
         let scale_mode = y_scale_mode.get();
-        let gran = infer_granularity(&fc.datetime);
-        let dmap = date_index_map(&h.datetime);
-
-        // Owned per-series history/forecast/bound value vectors.
-        struct SeriesVals {
-            color_idx: usize,
-            name: String,
-            h: Vec<f64>,
-            f: Vec<f64>,
-            up: Vec<f64>,
-            lo: Vec<f64>,
-        }
-        let mut data: Vec<SeriesVals> = Vec::new();
-        for (color_idx, s) in h.series.iter().enumerate() {
-            if !ss.get(color_idx).copied().unwrap_or(false) {
-                continue;
+        let editor_open = edits.editor_open.get();
+        let active_series = edits.edit_series.get();
+        let selected_row = edits.edit_row.get();
+        let rendered_px = forecast_ui.rendered_px.get();
+        let out = history.with(|h| {
+            forecast.with(|fc| {
+                let (Some(h), Some(fc)) = (h.as_ref(), fc.as_ref()) else {
+                    return None;
+                };
+                series_links.with(|links| {
+                    edits.overrides.with(|ovr| {
+                        edits.preview.with(|preview| {
+                            upper.with(|up| {
+                                lower.with(|lo| {
+                                    Some(forecast_chart_output(ForecastChartInputs {
+                                        history: h,
+                                        forecast: fc,
+                                        links,
+                                        overrides: ovr,
+                                        preview: preview.as_ref(),
+                                        upper: up.as_ref(),
+                                        lower: lo.as_ref(),
+                                        features: feats.as_ref(),
+                                        show_bands: bands,
+                                        enabled,
+                                        zoom,
+                                        scale_mode,
+                                        editor_open,
+                                        active_series,
+                                        selected_row,
+                                        rendered_px,
+                                    }))
+                                })
+                            })
+                        })
+                    })
+                })
+            })
+        });
+        match out {
+            Some(out) => forecast_ui.set_output(out),
+            None => {
+                forecast_ui.svg.set(String::new());
+                forecast_ui.geom.set(None);
             }
-            let fc_idx = fc
-                .index_of(&s.name)
-                .unwrap_or_else(|| color_idx.min(fc.series.len().saturating_sub(1)));
-            data.push(SeriesVals {
-                color_idx,
-                name: s.name.clone(),
-                h: s.values.clone(),
-                f: effective_values(&fc, &ovr, fc_idx),
-                up: up
-                    .as_ref()
-                    .map(|bounds| effective_bound_values(&fc, bounds, &ovr, fc_idx))
-                    .unwrap_or_default(),
-                lo: lo
-                    .as_ref()
-                    .map(|bounds| effective_bound_values(&fc, bounds, &ovr, fc_idx))
-                    .unwrap_or_default(),
-            });
         }
-
-        let series: Vec<svg::ChartSeries<'_>> = data
-            .iter()
-            .map(|d| svg::ChartSeries {
-                h: &d.h,
-                f: &d.f,
-                upper: (!d.up.is_empty()).then_some(d.up.as_slice()),
-                lower: (!d.lo.is_empty()).then_some(d.lo.as_slice()),
-                color_idx: d.color_idx,
-            })
-            .collect();
-        let markers: Vec<Vec<FeatureMarker>> = data
-            .iter()
-            .map(|d| {
-                feats
-                    .as_ref()
-                    .map(|f| markers_for_series(f, &d.name, &dmap, &d.h))
-                    .unwrap_or_default()
-            })
-            .collect();
-        let out = svg::line_chart_ex(
-            &series,
-            &h.datetime,
-            &fc.datetime,
-            zoom,
-            bands,
-            &markers,
-            enabled,
-            gran,
-            scale_mode,
-        );
-        forecast_ui.set_output(out);
     });
 
     // Default the forecast view to the last ~90 history points + all forecast
     // when a new forecast arrives (drag/reset takes over from there).
     create_effect(move |_| {
-        if let (Some(h), Some(fc)) = (history.get(), forecast.get()) {
-            let total = h.datetime.len() + fc.datetime.len();
+        if let (Some(history_len), Some(forecast_len)) = (
+            history.with(|h| h.as_ref().map(|h| h.datetime.len())),
+            forecast.with(|f| f.as_ref().map(|f| f.datetime.len())),
+        ) {
+            let total = history_len + forecast_len;
             if total > 0 {
-                let start = h.datetime.len().saturating_sub(90);
+                let start = history_len.saturating_sub(90);
                 forecast_ui.zoom.set(Some((start, total - 1)));
-            }
-        }
-    });
-
-    // Cached or newly generated forecasts may have fewer series than the prior
-    // selection; keep the controlled adjustment picker on a valid forecast index.
-    create_effect(move |_| {
-        if let Some(fc) = forecast.get() {
-            if adj_sel.get() >= fc.series.len() {
-                adj_sel.set(0);
             }
         }
     });
 
     // Tooltip resolvers: absolute axis index -> (date label, value rows).
     let history_tooltip = Callback::new(move |idx: usize| {
-        let h = history.get_untracked()?;
-        let ss = sel_set.get_untracked();
-        let selected_series: Vec<&crate::model::SeriesData> = h
-            .series
-            .iter()
-            .enumerate()
-            .filter(|(series_index, _)| ss.get(*series_index).copied().unwrap_or(false))
-            .map(|(_, series)| series)
-            .collect();
-        let date = h
-            .datetime
-            .get(idx)
-            .map(|d| fmt_date(d, infer_granularity(&h.datetime)))?;
-        let rows: Vec<TtRow> = selected_series
-            .iter()
-            .filter_map(|series| {
-                let color_index = h.index_of(&series.name)?;
-                series
-                    .values
-                    .get(idx)
-                    .map(|value| (color_index, series.name.clone(), *value))
-            })
-            .collect();
-        let detected_feature_kinds = features
-            .get()
-            .as_ref()
-            .map(|feature_data| {
-                feature_kinds_at_index(feature_data, &selected_series, &h.datetime, idx)
-            })
-            .unwrap_or_default();
-        Some((date, rows, detected_feature_kinds))
-    });
-    let forecast_tooltip = Callback::new(move |idx: usize| {
-        let h = history.get_untracked()?;
-        let fc = forecast.get_untracked()?;
-        let ovr = overrides.get_untracked();
-        let ss = sel_set.get_untracked();
-        let nh = h.datetime.len();
-        let selected_series: Vec<(usize, &crate::model::SeriesData)> = h
-            .series
-            .iter()
-            .enumerate()
-            .filter(|(series_index, _)| ss.get(*series_index).copied().unwrap_or(false))
-            .collect();
-        let gran = infer_granularity(&fc.datetime);
-        let date = if idx < nh {
-            fmt_date(h.datetime.get(idx)?, gran)
-        } else {
-            fmt_date(fc.datetime.get(idx - nh)?, gran)
-        };
-        let rows: Vec<TtRow> = selected_series
-            .iter()
-            .filter_map(|(color_index, series)| {
-                let v = if idx < nh {
-                    series.values.get(idx).copied()
-                } else {
-                    let fc_idx = fc.index_of(&series.name)?;
-                    effective_values(&fc, &ovr, fc_idx).get(idx - nh).copied()
-                }?;
-                Some((*color_index, series.name.clone(), v))
-            })
-            .collect();
-        let selected_history_series: Vec<&crate::model::SeriesData> =
-            selected_series.iter().map(|(_, series)| *series).collect();
-        let detected_feature_kinds = if idx < nh {
-            features
-                .get()
-                .as_ref()
-                .map(|feature_data| {
-                    feature_kinds_at_index(feature_data, &selected_history_series, &h.datetime, idx)
+        history.with(|h| {
+            let h = h.as_ref()?;
+            let links = sel_set.with(|ss| visible_series_links(h, None, ss));
+            let selected_series: Vec<&crate::model::SeriesData> = links
+                .iter()
+                .map(|link| &h.series[link.history_index])
+                .collect();
+            let date = h
+                .datetime
+                .get(idx)
+                .map(|d| fmt_date(d, infer_granularity(&h.datetime)))?;
+            let rows: Vec<TtRow> = links
+                .iter()
+                .filter_map(|link| {
+                    let value = h.series[link.history_index].values.get(idx)?;
+                    Some((link.history_index, link.name.clone(), *value))
                 })
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        Some((date, rows, detected_feature_kinds))
+                .collect();
+            let detected_feature_kinds = features
+                .with(|f| {
+                    f.as_ref().map(|feature_data| {
+                        feature_kinds_at_index(feature_data, &selected_series, &h.datetime, idx)
+                    })
+                })
+                .unwrap_or_default();
+            Some((date, rows, detected_feature_kinds))
+        })
+    });
+    // Reads the same displayed values as the chart (preview included), tracked
+    // so an open tooltip follows a changing preview.
+    let forecast_tooltip = Callback::new(move |idx: usize| {
+        history.with(|h| {
+            forecast.with(|fc| {
+                let (h, fc) = (h.as_ref()?, fc.as_ref()?);
+                let nh = h.datetime.len();
+                let gran = infer_granularity(&fc.datetime);
+                let date = if idx < nh {
+                    fmt_date(h.datetime.get(idx)?, gran)
+                } else {
+                    fmt_date(fc.datetime.get(idx - nh)?, gran)
+                };
+                series_links.with(|links| {
+                    let rows: Vec<TtRow> = edits.overrides.with(|ovr| {
+                        edits.preview.with(|preview| {
+                            links
+                                .iter()
+                                .filter_map(|link| {
+                                    let value = if idx < nh {
+                                        *h.series[link.history_index].values.get(idx)?
+                                    } else {
+                                        displayed_value(
+                                            fc,
+                                            ovr,
+                                            preview.as_ref(),
+                                            link.forecast_index?,
+                                            idx - nh,
+                                        )
+                                    };
+                                    Some((link.history_index, link.name.clone(), value))
+                                })
+                                .collect()
+                        })
+                    });
+                    let detected_feature_kinds = if idx < nh {
+                        let selected_series: Vec<&crate::model::SeriesData> = links
+                            .iter()
+                            .map(|link| &h.series[link.history_index])
+                            .collect();
+                        features
+                            .with(|f| {
+                                f.as_ref().map(|feature_data| {
+                                    feature_kinds_at_index(
+                                        feature_data,
+                                        &selected_series,
+                                        &h.datetime,
+                                        idx,
+                                    )
+                                })
+                            })
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    Some((date, rows, detected_feature_kinds))
+                })
+            })
+        })
+    });
+    // A short click in the forecast region opens that row in the editor.
+    let forecast_point_click = Callback::new(move |idx: usize| {
+        let history_len = history.with_untracked(|h| h.as_ref().map_or(0, |h| h.datetime.len()));
+        let forecast_len = forecast.with_untracked(|f| f.as_ref().map_or(0, |f| f.datetime.len()));
+        if idx >= history_len && idx - history_len < forecast_len {
+            edits.select_row(idx - history_len);
+        }
     });
     let install_pwa = move |_| {
         spawn_local(async move {
@@ -1914,7 +1824,7 @@ pub fn App() -> impl IntoView {
                 view! {
                     <section class="md-card">
                         {section_header("II", "Your data")}
-                        {chart_block(history_ui, history_tooltip)}
+                        {chart_block(history_ui, history_tooltip, None)}
 
                         <div class="md-chart-controls" style="margin-top:8px">
                             {(names.len() > 1)
@@ -2027,27 +1937,22 @@ pub fn App() -> impl IntoView {
                             </button>
                         })}
                         <span class="spacer"></span>
+                        {move || edits.preview.with(Option::is_some).then(|| view! {
+                            <span class="md-preview-chip" title="Ramp preview: not applied or saved yet">
+                                "Preview"
+                            </span>
+                        })}
                         <div class="md-chart-legend" aria-label="Chart legend">
                             <span><i class="actuals"></i>"Actuals"</span>
                             <span><i class="forecast"></i>"Forecast"</span>
+                            {move || (edits.counts.with(|c| c.total_points > 0)
+                                || edits.preview.with(Option::is_some))
+                                .then(|| view! { <span><i class="edited"></i>"Edited (original dashed)"</span> })}
                         </div>
                     </div>
-                    {chart_block(forecast_ui, forecast_tooltip)}
+                    {chart_block(forecast_ui, forecast_tooltip, Some(forecast_point_click))}
 
-                    <details class="md-expander" style="margin-top:12px">
-                        <summary>"Adjust forecast points"</summary>
-                        {move || adjust_rows(forecast, overrides, adj_sel)}
-                    </details>
-
-                    <div class="md-btn-row" style="margin-top:12px">
-                        <button class="md-btn filled" on:click=download_forecast>"Download forecast CSV"</button>
-                        <button class="md-btn text"
-                            disabled=move || !has_adjustments()
-                            title="Restore the original, un-adjusted forecast"
-                            on:click=reset_adjustments>
-                            "Reset adjustments"
-                        </button>
-                    </div>
+                    {forecast_editor(edits, download_forecast)}
                 </section>
             })}
 
@@ -2125,88 +2030,6 @@ fn data_table(data: &WideData, sel: usize) -> View {
         </div>
     }
     .into_view()
-}
-
-fn adjust_rows(
-    forecast: RwSignal<Option<WideData>>,
-    overrides: RwSignal<Overrides>,
-    adj_sel: RwSignal<usize>,
-) -> View {
-    let Some(fc) = forecast.get() else {
-        return ().into_view();
-    };
-
-    // Series picker — only shown when there are multiple forecast series.
-    let series_picker = if fc.series.len() > 1 {
-        let names: Vec<(usize, String)> = fc
-            .series
-            .iter()
-            .enumerate()
-            .map(|(i, s)| (i, s.name.clone()))
-            .collect();
-        view! {
-            <div class="md-field" style="max-width:220px; margin-bottom:8px">
-                <label class="md-label">"Adjust series"</label>
-                <select
-                    on:change=move |ev| {
-                        if let Ok(n) = event_target_value(&ev).parse::<usize>() {
-                            adj_sel.set(n);
-                        }
-                    }
-                >
-                    {names.into_iter().map(|(i, name)| view! {
-                        <option
-                            value=i.to_string()
-                            prop:selected=move || adj_sel.get() == i
-                        >
-                            {name}
-                        </option>
-                    }).collect_view()}
-                </select>
-            </div>
-        }
-        .into_view()
-    } else {
-        ().into_view()
-    };
-
-    // `adj_sel` is always a forecast-series index, matching this picker.
-    let idx = adj_sel.get().min(fc.series.len().saturating_sub(1));
-    let s = match fc.series.get(idx) {
-        Some(s) => s.clone(),
-        None => return ().into_view(),
-    };
-    let (lo, hi) = finite_range(&s.values);
-    let step = ((hi - lo) / 200.0).max(1e-6);
-
-    let rows = (0..s.values.len())
-        .map(|r| {
-            let orig = s.values[r];
-            let dt = fc.datetime.get(r).cloned().unwrap_or_default();
-            view! {
-                <div class="md-adjust-row">
-                    <span class="md-label">{dt}</span>
-                    <input type="range"
-                        min=lo.to_string() max=hi.to_string() step=step.to_string()
-                        prop:value=move || {
-                            overrides.get().get(idx).and_then(|c| c.get(r)).copied().flatten().unwrap_or(orig).to_string()
-                        }
-                        on:input=move |ev| {
-                            let v = event_target_value(&ev).parse::<f64>().unwrap_or(orig);
-                            overrides.update(|o| {
-                                if let Some(col) = o.get_mut(idx) {
-                                    if r < col.len() { col[r] = Some(v); }
-                                }
-                            });
-                        } />
-                    <span>{move || format!("{:.3}",
-                        overrides.get().get(idx).and_then(|c| c.get(r)).copied().flatten().unwrap_or(orig))}</span>
-                </div>
-            }
-        })
-        .collect_view();
-
-    view! { <div>{series_picker}{rows}</div> }.into_view()
 }
 
 // ---------------------------------------------------------------------------
