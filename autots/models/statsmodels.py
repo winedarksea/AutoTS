@@ -238,24 +238,39 @@ def glm_forecast_by_column(current_series, X, Xf, args):
     family = args['family']
     # GLM.fit collapses verbose to a bool (original verbose > 1 becomes True)
     verbose = args['verbose']
-    values = current_series.to_numpy(dtype=float)
+    values = current_series.to_numpy(dtype=float, na_value=np.nan)
     finite_values = values[np.isfinite(values)]
-    if finite_values.size > 0 and finite_values.min() == finite_values.max():
+    # Keep zeros in count and binary targets. Gamma requires positive values,
+    # so retain its existing substitution except on an entirely zero series.
+    if str(family).lower() == 'gamma' and np.any(finite_values == 0):
+        nonzero = finite_values[finite_values != 0]
+        if nonzero.size:
+            values = np.where(values == 0, np.min(np.abs(nonzero)), values)
+            finite_values = values[np.isfinite(values)]
+    if not finite_values.size:
+        Pred = np.full(len(Xf), np.nan)
+    elif finite_values.min() == finite_values.max():
         Pred = np.full(len(Xf), finite_values[0])
     else:
         try:
             model = SM_GLM(
                 values, X, family=glm_family_instance(family), missing='drop'
             ).fit(disp=verbose)
-            Pred = model.predict(Xf)
-        except (ValueError, FloatingPointError, PerfectSeparationError) as error:
-            # ValueError also covers numpy LinAlgError
+        except (
+            ValueError,
+            np.linalg.LinAlgError,
+            FloatingPointError,
+            PerfectSeparationError,
+        ) as error:
             if verbose:
                 print(
                     f"GLM failed for series {series_name} with family {family}, "
                     f"returning NaN forecast: {error}"
                 )
             Pred = np.full(len(Xf), np.nan)
+        else:
+            # A mismatched forecast design affects every series and must surface.
+            Pred = model.predict(Xf)
     Pred = pd.Series(Pred)
     Pred.name = series_name
     return Pred
@@ -373,9 +388,6 @@ class GLM(ModelObject):
                 X = X.reshape(-1, 1)
             X = np.concatenate((X, self.future_regressor_train), axis=1)
 
-        self.df_train = self.df_train.replace(0, np.nan)
-        fill_vals = self.df_train.abs().min(axis=0, skipna=True)
-        self.df_train = self.df_train.fillna(fill_vals).fillna(0.1)
         if self.regression_type == 'datepart':
             Xf = date_part(test_index, method='expanded').to_numpy()
         elif self.regression_type in base_seasonalities or isinstance(
@@ -394,9 +406,9 @@ class GLM(ModelObject):
                 Xf = np.concatenate((Xf.reshape(-1, 1), x_tf.to_numpy()), axis=1)
             else:
                 Xf = np.concatenate((Xf, x_tf.to_numpy()), axis=1)
-        if self.constant or self.constant == 'True':
+        if self.constant in [True, 'True', 'true']:
             Xf = add_constant(Xf, has_constant='add')
-        if self.regression_type == 'User':
+        if self.regression_type in ['User', 'user']:
             if future_regressor.ndim == 1:
                 future_regressor = np.array(future_regressor).reshape(-1, 1)
             if Xf.ndim == 1:
@@ -415,7 +427,7 @@ class GLM(ModelObject):
         else:
             pool_verbose = 0
 
-        if self.n_jobs in [0, 1] or len(cols) < 4:
+        if self.n_jobs in [None, 0, 1] or len(cols) < 4:
             parallel = False
         elif not joblib_present:
             parallel = False
@@ -519,7 +531,7 @@ def ets_degrade_args_for_series(current_series, args):
     forecast. Other columns keep the configured model because each gets its own copy.
     """
     series_args = dict(args)
-    values = current_series.to_numpy(dtype=float)
+    values = current_series.to_numpy(dtype=float, na_value=np.nan)
     non_nan_count = int(np.count_nonzero(~np.isnan(values)))
     reasons = []
     seasonal_periods = args['seasonal_periods']
@@ -535,7 +547,7 @@ def ets_degrade_args_for_series(current_series, args):
         )
     if np.any(values <= 0):
         for component in ['trend', 'seasonal']:
-            if series_args[component] == 'multiplicative':
+            if series_args[component] in ('multiplicative', 'mul'):
                 series_args[component] = 'additive'
                 reasons.append(f"{component} multiplicative -> additive, values <= 0")
     if reasons and args['verbose'] > 1:
@@ -637,7 +649,7 @@ class ETS(ModelObject):
         }
 
         cols = self.df_train.columns.tolist()
-        if self.n_jobs in [0, 1] or len(cols) < 4:
+        if self.n_jobs in [None, 0, 1] or len(cols) < 4:
             parallel = False
         elif not joblib_present:
             parallel = False
@@ -652,6 +664,15 @@ class ETS(ModelObject):
             """Run one series of ETS and return prediction."""
             series_name = current_series.name
             args = ets_degrade_args_for_series(current_series, args)
+            if current_series.hasnans:
+                # Count observations before filling. Dropping interior gaps would
+                # shift the phase of the seasonal cycle and the forecast origin.
+                first = current_series.first_valid_index()
+                if first is None:
+                    return pd.Series(np.nan, index=test_index, name=series_name)
+                current_series = current_series.loc[first:].astype(float).interpolate()
+                if len(current_series) == 1:
+                    return pd.Series(current_series.iloc[0], index=test_index, name=series_name)
             with warnings.catch_warnings():
                 if args['verbose'] < 2:
                     warnings.simplefilter("ignore")
@@ -684,7 +705,7 @@ class ETS(ModelObject):
                     esPred = esResult.predict(
                         start=srt, end=srt + args['forecast_length'] - 1
                     )
-                    esPred = pd.Series(esPred)
+                    esPred = pd.Series(np.asarray(esPred), index=test_index)
                 except Exception as e:
                     # this error handling is meant for horizontal ensembles where it will only then be needed for select series
                     if args['verbose'] > 1:

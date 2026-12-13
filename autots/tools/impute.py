@@ -361,9 +361,10 @@ def _impute_live_columns_sklearn(df, make_imputer):
     live_mask = ~all_nan_mask
     result = pd.DataFrame(np.nan, index=df.index, columns=df.columns, dtype=float)
     if live_mask.any():
-        result.iloc[:, live_mask] = make_imputer().fit_transform(
-            df.iloc[:, live_mask]
-        )
+        # sklearn rejects mixed string and integer feature names. We already
+        # restore labels by position, so only pass the numeric observations.
+        live = df.iloc[:, live_mask].to_numpy(dtype=float, na_value=np.nan)
+        result.iloc[:, live_mask] = make_imputer().fit_transform(live)
     return result
 
 

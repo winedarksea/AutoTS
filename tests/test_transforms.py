@@ -567,6 +567,45 @@ class TestTransforms(unittest.TestCase):
             # Should handle NaN gracefully or fail with clear error
             self.assertIsInstance(e, (ValueError, TypeError))
 
+    def test_reconciliation_single_series_and_one_step(self):
+        panel = pd.DataFrame(
+            {"x": [2.0, 4.0, 3.0, 9.0], "y": [4.0, 6.0, 5.0, 2.0]},
+            index=pd.date_range("2024-01-01", periods=4),
+        )
+        for width in (1, 2):
+            for source in ("historical", "forecasts"):
+                with self.subTest(width=width, source=source):
+                    history = panel.iloc[:, :width]
+                    transformer = ReconciliationTransformer(
+                        reconciliation_params={"cov_source": source}
+                    )
+                    transformed = transformer.fit_transform(history)
+                    restored = transformer.inverse_transform(transformed.tail(1))
+                    pd.testing.assert_frame_equal(restored, history.tail(1))
+
+    def test_trend_first_rolling_filter_and_mean_difference_transform(self):
+        from autots.tools.transform import MeanDifference, RegressionFilter
+
+        history = pd.DataFrame(
+            {"x": np.arange(30.0) ** 2},
+            index=pd.date_range("2024-01-01", periods=30),
+        )
+        for transformer in (
+            MeanDifference(),
+            RegressionFilter(
+                run_order="trend_first",
+                trend_method="rolling_mean",
+                rolling_window=5,
+                regression_params={
+                    "datepart_method": "simple",
+                    "holiday_countries_used": False,
+                    "regression_model": {"model": "LinearRegression", "model_params": {}},
+                },
+            ),
+        ):
+            expected = transformer.fit_transform(history)
+            pd.testing.assert_frame_equal(transformer.transform(history), expected)
+
     def test_reconciliation_transformer_basic(self):
         """Test ReconciliationTransformer basic functionality."""
         # Create simple test data with multiple series

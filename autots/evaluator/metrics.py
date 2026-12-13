@@ -20,9 +20,8 @@ def _observed_row_count(observed):
     on an all-NaN column. Unobserved actuals are missing data, not zero error rows,
     so they must not enlarge the denominator of a mean.
     """
-    count = np.count_nonzero(observed, axis=0).astype(float)
-    count[count == 0] = np.nan
-    return count
+    count = np.count_nonzero(observed, axis=0)
+    return np.where(count == 0, np.nan, count)
 
 
 def _mean_over_observed(values, observed):
@@ -31,7 +30,7 @@ def _mean_over_observed(values, observed):
     Uses np.sum, not nansum, at observed rows: a NaN forecast there must still propagate
     to NaN as the original np.mean did, rather than being silently dropped.
     """
-    return np.sum(np.where(observed, values, 0.0), axis=0) / _observed_row_count(observed)
+    return np.sum(np.asarray(values), axis=0, where=observed) / _observed_row_count(observed)
 
 
 def symmetric_mean_absolute_percentage_error(actual, forecast):
@@ -233,7 +232,7 @@ def contour(A, F):
     Expects two, 2-D numpy arrays of forecast_length * n series
     Returns a 1-D array of results in len n series
 
-    NaNs diffs are filled with 0, essentially equiavelent to assuming a forward fill of NaN
+    Differences touching a missing actual are excluded.
 
     Concat the last row of history to head of both A and F (req for 1 step)
 
@@ -242,32 +241,12 @@ def contour(A, F):
         F (numpy.array): predicted values
     """
 
-    try:
-        # On the assumption flat lines common in forecasts,
-        # but exceedingly rare in real world
-        contour_result = np.sum(
-            (np.nan_to_num(np.diff(A, axis=0)) >= 0)
-            == (np.nan_to_num(np.diff(F, axis=0)) > 0),
-            axis=0,
-        ) / (F.shape[0] - 1)
-    except Exception:
-        contour_result = np.nan
-    return contour_result
+    return _precomp_contour(np.diff(A, axis=0), np.diff(F, axis=0))
 
 
 def _precomp_contour(diff_A, diff_F):
-    """A measure of how well the actual and forecast follow the same pattern of change."""
-
-    try:
-        # Rows where the actual diff is NaN (missing actual, or adjacent to one) are
-        # excluded; otherwise NaN -> 0 counts them as a fixed direction and penalizes a perfect forecast
-        contour_result = _mean_over_observed(
-            (np.nan_to_num(diff_A) >= 0) == (np.nan_to_num(diff_F) > 0),
-            ~np.isnan(diff_A),
-        )
-    except Exception:
-        contour_result = np.nan
-    return contour_result
+    """Compare directions only where both endpoints of the actual change exist."""
+    return _mean_over_observed((diff_A >= 0) == (diff_F > 0), ~np.isnan(diff_A))
 
 
 def threshold_loss(actual, forecast, threshold, penalty_threshold=None):
@@ -360,8 +339,7 @@ def smape(actual, forecast, ae, nan_flag=True):
     # NaN actuals still propagate: NaN != 0 is True, so those points divide to NaN
     if nan_flag:
         # handle fully nan actuals
-        div = np.count_nonzero(~np.isnan(actual), axis=0).astype(float)
-        div[div == 0] = np.nan
+        div = _observed_row_count(~np.isnan(actual))
         return (np.nansum(inner, axis=0) * 200) / div
     else:
         return (np.sum(inner, axis=0) * 200) / actual.shape[0]
@@ -395,10 +373,8 @@ def msle(full_errors, ae, le, nan_flag=True):
 
 def oda(A, F, last_of_array):
     """Origin Directional Accuracy, the accuracy of growth or decline relative to most recent data."""
-    return (
-        # np.nansum(np.sign(F - last_of_array) == np.sign(A - last_of_array), axis=0) / F.shape[0]
-        np.nanmean(np.sign(F - last_of_array) == np.sign(A - last_of_array), axis=0)
-    )
+    direction_matches = np.sign(F - last_of_array) == np.sign(A - last_of_array)
+    return _mean_over_observed(direction_matches, ~np.isnan(A))
 
 
 def qae(ae, q=0.9, nan_flag=True):
@@ -503,11 +479,7 @@ def unsorted_wasserstein(F, A):
     Forecast is zeroed at unobserved actual positions (NaN actuals contribute nothing
     to nancumsum), and those rows are excluded from the mean.
     """
-    observed = ~np.isnan(A)
-    cumsum_P = np.cumsum(np.where(observed, F, 0.0), axis=0)
-    # actuals may have NaNs but forecasts should not
-    cumsum_A = np.nancumsum(A, axis=0)
-    return _mean_over_observed(np.abs(cumsum_P - cumsum_A), observed)
+    return precomp_wasserstein(F, np.nancumsum(A, axis=0), observed=~np.isnan(A))
 
 
 def precomp_wasserstein(F, cumsum_A, observed=None):
@@ -716,10 +688,6 @@ def full_metric_evaluation(
     if cumsum_A is None:
         cumsum_A = np.nancumsum(A, axis=0)
 
-    # fill with zero where applicable
-    filled_full_mae_errors = full_mae_errors.copy()
-    filled_full_mae_errors[np.isnan(filled_full_mae_errors)] = 0
-
     log_errors = np.log1p(full_mae_errors)
 
     # concat most recent history to enable full-size diffs
@@ -766,8 +734,7 @@ def full_metric_evaluation(
 
     direc_sign = np.sign(F - last_of_array) == np.sign(A - last_of_array)
     weights = np.geomspace(1, 10, full_mae_errors.shape[0])[:, np.newaxis]
-    # NaN actual gives NaN sign, so direc_sign is False there; oda must skip those rows, not count them
-    oda_result = _mean_over_observed(direc_sign, observed)
+    oda_result = np.sum(direc_sign, axis=0) / observed_row_count
     # calculate 'u' shaped weighting for uwmae
     u_weights = np.ones_like(weights)
     frac_shape = F.shape[0] * 0.1
@@ -825,38 +792,24 @@ def full_metric_evaluation(
             # 'contour': contour(lA, lF),
             'contour': _precomp_contour(diff_A, diff_F),
             # maximum error point
-            'maxe': np.max(filled_full_mae_errors, axis=0),  # TAKE MAX for AGG
+            'maxe': np.max(full_mae_errors, axis=0, where=observed, initial=0),
             # origin directional accuracy
             # 'oda': np.nansum(direc_sign, axis=0) / F.shape[0],
             'oda': oda_result,
             # plus one to squared errors to assure errors in 0 to 1 are still bigger than abs error
-            "dwae": (
-                (
-                    (
-                        np.nansum(
-                            np.where(
-                                direc_sign,
-                                filled_full_mae_errors,
-                                squared_errors + 1,
-                            ),
-                            axis=0,
-                        )
-                        / observed_row_count
-                    )
-                    / scaler
-                )
-                + 1
-            )
-            ** 0.5,
+            "dwae": np.sqrt(
+                1 + np.sum(
+                    np.where(direc_sign, full_mae_errors, squared_errors + 1),
+                    axis=0,
+                    where=observed,
+                ) / observed_row_count / scaler
+            ),
             # mean of values less than 85th percentile of error
             'mqae': mqae(full_mae_errors, q=0.85, nan_flag=nan_flag),
-            # endpoint weighted mean absolute error
-            'ewmae': np.nansum(
-                filled_full_mae_errors * weights, axis=0
-            )
-            / observed_row_count,  # pronunciation guide: "eeeewwwwwwhh, ma!"
-            # 'u' weighted (start and end highest priority) rmse
-            'uwmse': np.nansum((filled_full_mae_errors * u_weights) ** 2, axis=0)
+            # Endpoint weights stay tied to the forecast horizon, even with gaps.
+            'ewmae': np.sum(full_mae_errors * weights, axis=0, where=observed)
+            / observed_row_count,
+            'uwmse': np.sum((full_mae_errors * u_weights) ** 2, axis=0, where=observed)
             / observed_row_count
             / scaler,
             'smoothness': smoothness(lF),
@@ -881,8 +834,13 @@ def full_metric_evaluation(
         },
         index=columns,
     )
-    # this only happens in a pretty rare edge case, so not sure if worth including
-    # result_df['smape'] = result_df['smape'].fillna(200)
+    # Empty sums and maxima would give an unobserved series a perfect score
+    # and dilute both weighted and unweighted averages across series.
+    if np.isnan(observed_row_count).any():
+        result_df.loc[
+            np.isnan(observed_row_count),
+            ['mate', 'matse', 'underestimate', 'overestimate', 'maxe'],
+        ] = np.nan
 
     if return_components:
         return (

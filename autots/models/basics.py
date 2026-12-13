@@ -3017,10 +3017,13 @@ class MetricMotif(ModelObject):
             raise ValueError(f"distance_metric: {distance_metric} not recognized")
 
         # select smallest windows
+        neighbor_count = min(k, scores.shape[0])
         if point_method == "closest":
-            min_idx = np.argsort(scores, axis=0)[:k]
+            min_idx = np.argsort(scores, axis=0)[:neighbor_count]
         else:
-            min_idx = np.argpartition(scores, k - 1, axis=0)[:k]
+            min_idx = np.argpartition(
+                scores, neighbor_count - 1, axis=0
+            )[:neighbor_count]
         # take the period starting AFTER the window
         test = (
             np.moveaxis(
@@ -3675,7 +3678,13 @@ class BallTreeMultivariateMotif(ModelObject):
             tree = BallTree(Xa[:, : self.window], metric=self.distance_metric)
             # Query the KDTree to find k nearest neighbors for each point in Xa
         Xb = compare_df.iloc[-self.window :].to_numpy().T
-        A, self.windows = tree.query(Xb, k=self.k)  # dualtree=True
+        # Both KDTree and BallTree require k <= the indexed window count; KDTree
+        # otherwise pads with an out-of-range index and BallTree raises.
+        neighbor_count = min(int(self.k), Xa.shape[0])
+        A, self.windows = tree.query(Xb, k=neighbor_count)  # dualtree=True
+        # Keep the series and neighbour axes present when k is one.
+        A = np.asarray(A).reshape(Xb.shape[0], neighbor_count)
+        self.windows = np.asarray(self.windows).reshape(Xb.shape[0], neighbor_count)
         if (
             self.combination_transformation is not None
             or self.comparison_transformation is not None

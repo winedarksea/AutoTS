@@ -2554,20 +2554,19 @@ class WindowRegression(ModelObject):
                 pred = self.fourier_encoder.transform(pred)
             if isinstance(pred, pd.DataFrame):
                 pred = pred.to_numpy(dtype=np.float32)
-            cY = pd.DataFrame(self.model.predict(pred.astype(float)))
-            # model output always spans the fitted horizon; timesteps must follow it
-            # so a shorter request can be sliced from the front below
+            model_output = self.model.predict(pred.astype(float))
+            # model output always spans the fitted horizon, so a shorter request
+            # can be sliced from its front below.
             if self.input_dim == 'multivariate':
-                cY.index = ['values']
-                cY.columns = np.tile(self.column_names, reps=self.forecast_length)
-                cY = cY.transpose().reset_index()
-                cY['timestep'] = np.repeat(
-                    range(self.forecast_length), repeats=len(self.column_names)
+                # window_maker flattens each timestep in the input column order.
+                # A pivot sorts series labels and silently swaps forecasts when
+                # the original columns are not already alphabetized.
+                cY = np.asarray(model_output).reshape(
+                    self.forecast_length, len(self.column_names)
                 )
-                cY = pd.pivot_table(cY, index='timestep', columns='index')
+                df = pd.DataFrame(cY[:forecast_length])
             else:
-                cY = cY.transpose()
-            df = cY.iloc[:forecast_length]
+                df = pd.DataFrame(model_output).T.iloc[:forecast_length]
 
         df.columns = self.column_names
         df.index = index
@@ -4227,14 +4226,19 @@ class PreprocessingRegression(ModelObject):
         history_rows = (
             df.shape[0] if max_history == 0 else min(df.shape[0], max_history)
         )
-        max_window = history_rows - (1 if one_step else forecast_length)
-        if max_window >= 1 and self.window_size > max_window:
+        if history_rows < 2:
+            raise ValueError("PreprocessingRegression requires at least two observations")
+        # Direct mode learns one regressor with the step as a feature, so even
+        # when history is shorter than the horizon it can use all observed steps.
+        max_window = max(1, history_rows - (1 if one_step else forecast_length))
+        if self.window_size > max_window:
             if self.verbose > 0:
                 print(
                     f"PreprocessingRegression window_size {self.window_size} exceeds "
                     f"what {history_rows} observations allow, reduced to {max_window}"
                 )
             self.window_size = max_window
+            self.last_window = self.last_window.tail(self.window_size)
         window_list = []
         for cdf in df_list:
             window_list.append(
@@ -4249,9 +4253,6 @@ class PreprocessingRegression(ModelObject):
         extras = self._construct_extras(
             df_index=df.index, future_regressor=future_regressor
         )
-
-        full_end = df.shape[0] - 1
-        window_end = full.shape[0] - 1
 
         max_hist_rev = max(0, df.shape[0] - max_history) if max_history != 0 else 0
 
@@ -4278,24 +4279,16 @@ class PreprocessingRegression(ModelObject):
             targets = []
             extra_sel = []
             forecast_steps = []
-            # concat and drop window of end of dataset
-            for n in range(forecast_length):
-                # don't include last point for windows as it is the training point
-                end_point = window_end - n - 1
-                if end_point > 0:
-                    window_idx = np.arange(0, end_point)
-                    windows.append(full[window_idx])
-                    # for y and target related vars, don't include first point
-                    target_idx = np.arange(
-                        self.window_size + n + max_hist_rev, full_end
-                    )
-                    if processed_y:
-                        targets.append(np.asarray(df_list[-1])[target_idx])
-                    else:
-                        targets.append(np.asarray(df)[target_idx])
-                    forecast_steps.append((np.ones_like(df) * n)[target_idx])
-                    if extras is not None:
-                        extra_sel.append(extras[target_idx])
+            # The last available target belongs to every feasible horizon.
+            # Prediction uses the same one-based step feature.
+            target_values = np.asarray(df_list[-1] if processed_y else df)
+            for step in range(1, min(forecast_length, len(full) - 1) + 1):
+                windows.append(full[:-step])
+                start = max_hist_rev + self.window_size + step - 1
+                targets.append(target_values[start:])
+                forecast_steps.append(np.full(targets[-1].shape, step))
+                if extras is not None:
+                    extra_sel.append(extras[start:])
             windows = np.concatenate(windows, axis=0)
             if extras is not None:
                 extra_sel = np.concatenate(extra_sel, axis=0)
@@ -4391,6 +4384,8 @@ class PreprocessingRegression(ModelObject):
     def _base_scaler(self, X):
         self.scaler_mean = np.mean(X, axis=0)
         self.scaler_std = np.std(X, axis=0)
+        # Short histories can provide just one training example per series.
+        self.scaler_std[self.scaler_std == 0] = 1
         return (X - self.scaler_mean) / self.scaler_std
 
     def _scale(self, X):
@@ -4479,7 +4474,9 @@ class PreprocessingRegression(ModelObject):
             )
             extras = self._construct_extras(index, c_reg)
             if extras is None:
-                self.pred = np.concatenate([full, forecast_steps], axis=1)
+                self.pred = np.concatenate(
+                    [np.tile(full, (forecast_length, 1)), forecast_steps], axis=1
+                )
             else:
                 self.pred = np.concatenate(
                     [

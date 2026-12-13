@@ -220,3 +220,44 @@ class TestSeasonal(unittest.TestCase):
 
         self.assertEqual(df.isna().sum().sum(), 0)
         self.assertFalse(any('_hour_' in col for col in df.columns))
+
+    def test_anchored_segment_one_step_matches_training_features(self):
+        from autots.models.basics import BasicLinearModel
+
+        method = "anchored_segment_fourier:quarter_end:2"
+        for frequency in ("D", "h", "30min"):
+            with self.subTest(frequency=frequency):
+                dates = pd.date_range("2024-01-01", periods=100, freq=frequency)
+                expected = date_part(dates, method=method)
+                single = date_part(dates[-1:], method=method)
+                pd.testing.assert_frame_equal(single, expected.tail(1))
+                if hasattr(dates, "as_unit"):
+                    for unit in ("us", "ns"):
+                        features = date_part(dates.as_unit(unit), method=method)
+                        np.testing.assert_allclose(features, expected)
+                model = BasicLinearModel(
+                    datepart_method=method, holiday_countries_used=False
+                ).fit(pd.DataFrame({"a": np.arange(99)}, index=dates[:-1]))
+                forecast = model.predict(1, just_point_forecast=True)
+                self.assertTrue(np.isfinite(forecast.to_numpy()).all())
+
+    def test_seasonality_motif_uses_available_neighbors(self):
+        from autots.models.basics import SeasonalityMotif
+
+        frame = pd.DataFrame(
+            {"x": np.arange(12.0)}, index=pd.date_range("2024-01-01", periods=12)
+        )
+        for independent in (False, True):
+            for method, k in (("weighted_mean", 20), ("trimmed_mean_40", 3),
+                              ("trimmed_mean_20", 1)):
+                with self.subTest(independent=independent, method=method, k=k):
+                    model = SeasonalityMotif(
+                        datepart_method="simple",
+                        point_method=method,
+                        window=3,
+                        independent=independent,
+                        k=k,
+                    )
+                    prediction = model.fit(frame).predict(2, just_point_forecast=True)
+                    self.assertTrue(np.isfinite(prediction.to_numpy()).all())
+                    self.assertEqual(len(model.result_windows), min(k, 12 if independent else 8))

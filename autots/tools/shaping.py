@@ -220,23 +220,18 @@ def long_to_wide(
         df_long[id_col] = 'First'
         df_long.drop_duplicates(subset=date_col, keep='first', inplace=True)
 
-    # drop any unnecessary columns
-    df_long = df_long[[date_col, id_col, value_col]]
-
-    # pivot to different wide shape
+    # Keep real series with no observations, while excluding null grouping
+    # keys and unused categorical IDs. Only empty timestamps are dropped.
+    df_long = df_long[[date_col, id_col, value_col]].dropna(subset=[date_col, id_col])
     df_wide = df_long.pivot_table(
-        values=value_col, index=date_col, columns=id_col, aggfunc=aggfunc
+        values=value_col,
+        index=date_col,
+        columns=id_col,
+        aggfunc=aggfunc,
+        observed=True,
+        dropna=False,
     )
-    df_wide = df_wide.sort_index(ascending=True)
-
-    # pivot_table(dropna=True) silently drops series whose values are all NaN; restore them as
-    # all-NaN columns so long and wide inputs agree. Only columns are restored, not rows.
-    all_series_ids = pd.Index(df_long[id_col].unique())
-    series_columns = df_wide.columns.union(all_series_ids)
-    series_columns.name = df_wide.columns.name
-    df_wide = df_wide.reindex(columns=series_columns)
-
-    return pd.DataFrame(df_wide)
+    return df_wide.dropna(how="all").sort_index()
 
 
 class NumericTransformer(object):

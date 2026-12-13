@@ -795,30 +795,12 @@ def _compute_anchor_positions(DTindex, scheme_key):
         )
     segment_indices = np.clip(segment_indices, 0, max_segment_index).astype(int)
 
-    start_int = np.fromiter(
-        (all_boundaries[i].value for i in segment_indices),
-        dtype=np.int64,
-        count=len(segment_indices),
-    )
-    end_int = np.fromiter(
-        (all_boundaries[i + 1].value for i in segment_indices),
-        dtype=np.int64,
-        count=len(segment_indices),
-    )
-
-    # cast to ns explicitly: .view('i8') is in the index's own unit (pandas 3 often uses us),
-    # while start_int/end_int from Timestamp.value are always ns
-    dt_int = DTindex.values.astype('datetime64[ns]').astype(np.int64)
-    durations = end_int - start_int
-    time_from_start = dt_int - start_int
-
-    segment_frac = np.divide(
-        time_from_start,
-        durations,
-        out=np.zeros_like(time_from_start, dtype=float),
-        where=durations != 0,
-    )
-    segment_frac = np.clip(segment_frac, 0.0, 1.0)
+    # Dividing timedeltas respects the resolution of each index and avoids
+    # converting dates outside the nanosecond timestamp range to int64.
+    boundaries = pd.DatetimeIndex(all_boundaries)
+    starts = boundaries.take(segment_indices)
+    ends = boundaries.take(segment_indices + 1)
+    segment_frac = np.clip(((DTindex - starts) / (ends - starts)).to_numpy(), 0, 1)
 
     segment_idx = segment_indices % (base_length - 1)
 
@@ -884,13 +866,14 @@ def anchored_segment_fourier_features(DTindex, method: str):
             columns.append(f"anchored_segment_{scheme_key}_segment{seg}_dow_{day}")
     feature_arrays.append(dow_data)
     # hourly gating when grains are hourly or faster
-    include_hour = False
-    if len(DTindex) > 1:
-        # Timedelta-based seconds are unit-independent (asi8 is ns or us depending on pandas dtype)
+    # A one-step forecast still carries its fixed frequency, but has no deltas.
+    if isinstance(DTindex.freq, pd.offsets.Tick):
+        include_hour = abs(DTindex.freq.nanos) <= pd.Timedelta(hours=1).value
+    elif len(DTindex) > 1:
         diffs = np.diff(DTindex.values) / np.timedelta64(1, 's')
-        if diffs.size > 0:
-            delta = float(np.median(np.abs(diffs)))
-            include_hour = delta <= 3600 + 1e-6
+        include_hour = np.median(np.abs(diffs)) <= 3600 + 1e-6
+    else:
+        include_hour = False
     if include_hour:
         hours = DTindex.hour
         hour_data = np.zeros((rows, n_segments * 24), dtype=float)
@@ -1394,11 +1377,13 @@ def seasonal_window_match(
     else:
         raise ValueError(f"distance_metric: {distance_metric} not recognized")
 
-    # select smallest windows
+    # Preserve the requested k for the partial-window policy below.
+    neighbor_count = min(k, len(scores))
+    distances = scores.mean(axis=1)
     if full_sort:
-        min_idx = np.argsort(scores.mean(axis=1), axis=0)[:k]
+        min_idx = np.argsort(distances)[:neighbor_count]
     else:
-        min_idx = np.argpartition(scores.mean(axis=1), k - 1, axis=0)[:k]
+        min_idx = np.argpartition(distances, neighbor_count - 1)[:neighbor_count]
     # take the period starting AFTER the window
     test = (
         np.broadcast_to(
@@ -1428,8 +1413,6 @@ def seasonal_independent_match(
         array[nan_array] = np.inf
     future_array = date_part(DTindex_future, method=datepart_method).to_numpy()
 
-    # when k is larger, can be more aggressive on allowing a longer portion into view
-    min_k = 5
     # compare windows by metrics
     a = array.to_numpy()[:, None]
     b = future_array
@@ -1461,17 +1444,12 @@ def seasonal_independent_match(
     else:
         raise ValueError(f"distance_metric: {distance_metric} not recognized")
 
-    # select smallest windows
+    k = min(k, len(scores))
     if full_sort:
         min_idx = np.argsort(scores, axis=0)[:k]
     else:
         min_idx = np.argpartition(scores, k - 1, axis=0)[:k]
-    # take the period starting AFTER the window
-    test = min_idx.T
-    # for data over the end, fill last value
-    if k > min_k:
-        test = np.where(test >= len(DTindex), -1, test)
-    return test, scores
+    return min_idx.T, scores
 
 
 def seasonal_repeating_wavelet(DTindex, p, order=12, sigma=4.0, wavelet_type='morlet'):

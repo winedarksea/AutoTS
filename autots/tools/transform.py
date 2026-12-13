@@ -1034,6 +1034,30 @@ class IntermittentOccurrence(EmptyTransformer):
         return invtrans_df
 
 
+def _restore_lagged_cumulative(seeds, increments, skip_missing=False):
+    """Solve y[t] = y[t - lag] + increments[t] for each series.
+
+    Each position modulo lag has an independent running sum, starting from
+    the corresponding seed. Pad only the final block, after all real rows.
+    """
+    lag = len(seeds)
+    rows, columns = increments.shape
+    if rows <= lag:
+        return seeds[:rows] + increments
+    padding = (-rows) % lag
+    if padding:
+        increments = np.pad(increments, ((0, padding), (0, 0)))
+    blocks = increments.reshape(-1, lag, columns)
+    if skip_missing:
+        # Match pandas cumsum: leave gaps missing and resume after each gap.
+        sums = np.nancumsum(blocks, axis=0)
+        sums[np.isnan(blocks)] = np.nan
+    else:
+        sums = np.cumsum(blocks, axis=0)
+    sums += seeds
+    return sums.reshape(-1, columns)[:rows]
+
+
 class RollingMeanTransformer(EmptyTransformer):
     """Attempt at Rolling Mean with built-in inverse_transform for time series
     inverse_transform can only be applied to the original series, or an immediately following forecast
@@ -1044,13 +1068,14 @@ class RollingMeanTransformer(EmptyTransformer):
         window (int): number of periods to take mean over
         fixed (bool): if True, don't inverse to volatile state
         macro_micro (bool): if True, split on rolling trend vs remainder and later recombine. Overrides fixed arg.
-        mean_type (str): "arithmetic" or "geometric" - type of mean to compute
+        mean_type (str): "arithmetic" or "geometric". Inverting geometric means
+            without a micro component requires positive values.
     """
 
     def __init__(
         self,
         window: int = 10,
-        fixed: bool = True,  # fixed=False appears to be broken as of 2025 for first values
+        fixed: bool = True,
         macro_micro: bool = False,
         suffix: str = "_lltmicro",
         center: bool = False,
@@ -1101,15 +1126,11 @@ class RollingMeanTransformer(EmptyTransformer):
                 raise ValueError(
                     "RollingMeanTransformer fixed=False requires center=False to invert forecasts"
                 )
+            if not self.fixed and self.mean_type == "geometric" and (df <= 0).any().any():
+                raise ValueError("Inverting geometric means requires positive observations")
             self.last_values = df.tail(self.window).ffill().bfill()
             self.first_values = df.head(self.window).ffill().bfill()
 
-        # df = (
-        #     df.tail(self.window + 1)
-        #     .rolling(window=self.window, min_periods=1, center=self.center)
-        #     .mean()
-        # )
-        # self.last_rolling = df.tail(1)
         return self
 
     def transform(self, df):
@@ -1146,7 +1167,6 @@ class RollingMeanTransformer(EmptyTransformer):
             micro = (df - macro).rename(columns=lambda x: str(x) + self.suffix)
             return pd.concat([macro, micro], axis=1)
         else:
-            self.last_rolling = macro.tail(self.window)
             return macro
 
     def fit_transform(self, df):
@@ -1175,6 +1195,8 @@ class RollingMeanTransformer(EmptyTransformer):
             return macro + micro
         elif self.fixed:
             return df
+        elif self.mean_type == "geometric" and (df <= 0).any().any():
+            raise ValueError("Inverting geometric means requires positive means")
         elif trans_method == "original" or (
             len(df.index) > 0 and df.index[0] == self.fit_start_index
         ):
@@ -1182,50 +1204,43 @@ class RollingMeanTransformer(EmptyTransformer):
         else:
             return self._invert_forecast(df)
 
-    @staticmethod
-    def _restore_lagged_cumulative(seeds, increments, lag):
-        """Solves y[k] = y[k - lag] + increments[k], with the first `lag` values of y given by seeds.
-
-        Vectorized: reshape increments into blocks of `lag` rows and cumsum down the block axis, so each
-        residue class mod lag is an independent running sum. No loop over rows or columns.
-        """
-        n_rows, n_cols = increments.shape
-        if n_rows == 0:
-            return np.empty((0, n_cols))
-        n_blocks = -(-n_rows // lag)
-        padded = np.zeros((n_blocks * lag, n_cols))
-        padded[:n_rows] = increments
-        blocks = padded.reshape(n_blocks, lag, n_cols)
-        restored = seeds[None, :, :] + np.cumsum(blocks, axis=0)
-        return restored.reshape(n_blocks * lag, n_cols)[:n_rows]
-
     def _invert_in_sample(self, df):
-        """Inverts rolling means for the full training series, starting at its first row.
-
-        Why lag=window: the window sum changes by y[t] - y[t - window] per step, so
-        y[t] = y[t - window] + window * (m[t] - m[t - 1]). Seeds are the true first `window` values from fit.
-        """
+        """Start with the original first window, then invert successive changes in its sum."""
         window = self.window
+        seeds = self.first_values.loc[:, df.columns].to_numpy(dtype=float)[:len(df)]
         means = df.to_numpy(dtype=float)
-        increments = window * (means[window:] - means[window - 1 : -1])
-        seeds = self.first_values.to_numpy(dtype=float)
-        restored = self._restore_lagged_cumulative(seeds, increments, window)
+        geometric = self.mean_type == "geometric"
+        if geometric:
+            means = np.log(means)
+            seeds = np.log(seeds)
+        increments = window * np.diff(means[window - 1 :], axis=0)
+        restored = _restore_lagged_cumulative(seeds, increments)
+        values = np.vstack([seeds, restored])
         return pd.DataFrame(
-            np.vstack([seeds, restored]), index=df.index, columns=df.columns
+            np.exp(values) if geometric else values, index=df.index, columns=df.columns
         )
 
     def _invert_forecast(self, df):
-        """Inverts rolling-mean forecasts that immediately follow the training data.
+        """The change in a rolling sum equals the incoming value minus the outgoing one."""
+        seeds = self.last_values.loc[:, df.columns].to_numpy(dtype=float)
+        means = df.to_numpy(dtype=float)
+        geometric = self.mean_type == "geometric"
+        if geometric:
+            # Geometric means are arithmetic means in log space.
+            seeds = np.log(seeds)
+            means = np.log(means)
 
-        Seeds are the last `window` training values, and the first increment uses the last training rolling mean.
-        """
-        window = self.window
-        last_mean = self.last_rolling.to_numpy(dtype=float)[-1:]
-        means = np.vstack([last_mean, df.to_numpy(dtype=float)])
-        increments = window * np.diff(means, axis=0)
-        seeds = self.last_values.to_numpy(dtype=float)
-        restored = self._restore_lagged_cumulative(seeds, increments, window)
-        return pd.DataFrame(restored, index=df.index, columns=df.columns)
+        # Before the first full window the count grows and no value leaves.
+        counts = np.minimum(self.window, len(seeds) + np.arange(1, len(df) + 1))
+        increments = np.diff(
+            means * counts[:, None], axis=0, prepend=seeds.sum(axis=0, keepdims=True)
+        )
+        if len(seeds) < self.window:
+            seeds = np.pad(seeds, ((self.window - len(seeds), 0), (0, 0)))
+        restored = _restore_lagged_cumulative(seeds, increments)
+        return pd.DataFrame(
+            np.exp(restored) if geometric else restored, index=df.index, columns=df.columns
+        )
 
 
 class SeasonalDifference(EmptyTransformer):
@@ -1744,6 +1759,12 @@ class DifferencedTransformer:
         Args:
             df (pandas.DataFrame): input dataframe.
         """
+        if self.lag < 1:
+            raise ValueError("DifferencedTransformer requires a positive lag")
+        if len(df) < self.lag:
+            raise ValueError(
+                f"DifferencedTransformer lag ({self.lag}) cannot exceed fitted history length ({len(df)})"
+            )
         self.last_values = df.iloc[-self.lag :]
         self.first_values = df.iloc[: self.lag]
         return self
@@ -1784,44 +1805,20 @@ class DifferencedTransformer:
                 - 'forecast' inverse the transform on a dataset immediately following the original.
         """
         if trans_method == "original":
-            # first `lag` rows are the untransformed originals, the rest are rebuilt from them
-            rebuilt_rest = self._rebuild_levels_from_seed(
-                df.iloc[self.lag :], self.first_values
-            )
-            index = self.first_values.index.append(df.index[self.lag :])
-            values = np.concatenate(
-                [self.first_values.to_numpy(dtype=float), rebuilt_rest]
-            )
-            return pd.DataFrame(values, index=index, columns=df.columns)
+            seeds = self.first_values.loc[:, df.columns].to_numpy(dtype=float)[:len(df)]
+            differences = df.iloc[self.lag :]
         elif trans_method == "forecast":
-            rebuilt = self._rebuild_levels_from_seed(df, self.last_values)
-            return pd.DataFrame(rebuilt, index=df.index, columns=df.columns)
+            seeds = self.last_values.loc[:, df.columns].to_numpy(dtype=float)
+            differences = df
         else:
             raise ValueError("Invalid transformation method specified.")
 
-    @staticmethod
-    def _cumsum_skipping_nan(values, axis=0):
-        """Cumsum that skips NaN like pandas: NaN positions stay NaN, sums continue past them."""
-        summed = np.nancumsum(values, axis=axis)
-        return np.where(np.isnan(values), np.nan, summed)
-
-    def _rebuild_levels_from_seed(self, differences, seed_frame):
-        """Invert y[t] = d[t] + y[t - lag] given the `lag` levels immediately before `differences`.
-
-        Why: each residue class (row position mod lag) is an independent cumsum started from
-        its own seed row. Reshaping to (blocks, lag, columns) does all classes at once.
-        """
-        diff_values = differences.to_numpy(dtype=float)
-        n_rows, n_cols = diff_values.shape
-        # ceiling division: a forecast shorter than lag still makes one (padded) block
-        n_blocks = -(-n_rows // self.lag)
-        padded = np.zeros((n_blocks * self.lag, n_cols))
-        # zero padding sits after the real rows, so it cannot change any real cumsum
-        padded[:n_rows] = diff_values
-        blocks = padded.reshape(n_blocks, self.lag, n_cols)
-        seed = seed_frame.to_numpy(dtype=float).reshape(1, self.lag, n_cols)
-        levels = self._cumsum_skipping_nan(blocks, axis=0) + seed
-        return levels.reshape(n_blocks * self.lag, n_cols)[:n_rows]
+        values = _restore_lagged_cumulative(
+            seeds, differences.to_numpy(dtype=float), skip_missing=True
+        )
+        if trans_method == "original":
+            values = np.vstack([seeds, values])
+        return pd.DataFrame(values, index=df.index, columns=df.columns)
 
 
 class PctChangeTransformer(EmptyTransformer):
@@ -2277,22 +2274,19 @@ class Discretize(EmptyTransformer):
                 self.bin_min = df.min(axis=0)
                 self.bin_max = df.max(axis=0)
             else:
-                steps = 1 / self.n_bins
-                quantiles = np.arange(0, 1 + steps, steps)
+                quantiles = np.linspace(0, 1, self.n_bins + 1)
                 if self.nan_flag:
                     bins = np.nanquantile(df, quantiles, axis=0, keepdims=True)
                 else:
                     bins = np.quantile(df, quantiles, axis=0, keepdims=True)
                 if self.discretization == "center":
-                    bins = np.cumsum(bins, dtype=float, axis=0)
-                    bins[2:] = bins[2:] - bins[:-2]
-                    bins = bins[2 - 1 :] / 2
+                    bins = (bins[1:] + bins[:-1]) / 2
                 elif self.discretization == "lower":
                     # keep the n_bins lower edges: bin k spans [bins[k], bins[k + 1])
-                    bins = np.delete(bins, (-1), axis=0)
+                    bins = bins[:-1]
                 elif self.discretization == "upper":
                     # keep the n_bins upper edges: bin k spans (bins[k - 1], bins[k]]
-                    bins = np.delete(bins, (0), axis=0)
+                    bins = bins[1:]
                 # self.bins is 2D (n_bins, n_columns): bin centers for center, edges otherwise
                 self.bins = bins.reshape((self.n_bins, len(df.columns)))
                 df = pd.DataFrame(
@@ -2361,8 +2355,9 @@ class Discretize(EmptyTransformer):
     def _discretized_values(self, values):
         """Map each value (rows x columns numpy array) to its bin's center or edge value."""
         bin_indices = self._assign_bin_indices(values)
-        column_indices = np.indices(bin_indices.shape)[1]
-        return self.bins[bin_indices, column_indices]
+        discretized = np.take_along_axis(self.bins, bin_indices, axis=0)
+        # Comparisons with NaN assign the first bin; retain missing observations instead.
+        return np.where(np.isnan(values), np.nan, discretized)
 
     def inverse_transform(self, df, trans_method: str = "forecast"):
         """Return data to original *or* forecast form.
@@ -7806,7 +7801,10 @@ class ReconciliationTransformer(EmptyTransformer):
         #    The user might choose to use it in "historical" mode in inverse_transform.
         #    shape => (M_bot, M_bot).
         bottom_data = df[self.bottom_level_cols_].values  # shape (T, M_bot)
-        if self.reconciliation_params.get("ledoit_wolf", False):
+        if len(bottom_data) < 2:
+            # One timestamp cannot estimate cross-series covariance.
+            self.cov_bottom_ = np.eye(self.n_bottom_)
+        elif self.n_bottom_ > 1 and self.reconciliation_params.get("ledoit_wolf", False):
             self.cov_bottom_ = ledoit_wolf_covariance(
                 bottom_data, assume_centered=False
             )
@@ -7956,7 +7954,11 @@ class ReconciliationTransformer(EmptyTransformer):
         # 2) Build base covariance from either historical or forecast data
         S = self.agg_matrix_  # shape => (n_levels_, n_bottom_)
 
-        if cov_source == "historical":
+        # A one-step forecast has no sample covariance. np.cov instead treats
+        # the different levels as observations of one variable in that case.
+        if cov_source == "historical" or (
+            cov_source == "forecasts" and len(y_all_forecast) < 2
+        ):
             # Use S cov_bottom S'
             # self.cov_bottom_ is (M_bottom x M_bottom)
             cov_all_base = S @ self.cov_bottom_ @ S.T

@@ -256,5 +256,57 @@ class TestVAR(unittest.TestCase):
         self.assert_forecasts_at_lag_one(model, 3)
 
 
+class TestSeriesIsolation(unittest.TestCase):
+    def setUp(self):
+        self.dates = pd.date_range("2024-01-01", periods=50, freq="D")
+        self.trend = np.linspace(5, 15, len(self.dates))
+
+    def test_glm_zero_constant_and_empty_targets_do_not_change_peer(self):
+        from autots.models.statsmodels import GLM
+
+        panel = pd.DataFrame(
+            {"zero": 0.0, "constant": 4.5, "empty": np.nan, "peer": self.trend},
+            index=self.dates,
+        )
+        panel.iloc[:5, 1] = np.nan
+        for family in ("Gaussian", "Gamma"):
+            with self.subTest(family=family):
+                model = GLM(family=family).fit(panel.copy())
+                forecast = model.predict(3).forecast
+                np.testing.assert_array_equal(forecast.zero, 0)
+                np.testing.assert_array_equal(forecast.constant, 4.5)
+                self.assertTrue(forecast["empty"].isna().all())
+                self.assertTrue(np.isfinite(forecast.peer).all())
+                peer = GLM(family=family).fit(panel[["peer"]]).predict(3).forecast
+                pd.testing.assert_series_equal(forecast.peer, peer.peer)
+                pd.testing.assert_frame_equal(model.df_train, panel)
+
+    def test_gaussian_glm_keeps_zero_observations(self):
+        from autots.models.statsmodels import GLM
+
+        panel = pd.DataFrame({"binary": np.arange(50) % 2}, index=self.dates)
+        forecast = GLM().fit(panel).predict(1, just_point_forecast=True)
+        self.assertAlmostEqual(forecast.iloc[0, 0], 0.5, delta=0.01)
+
+    def test_ets_limits_seasonality_to_observed_cycles(self):
+        from autots.models.statsmodels import ETS
+
+        panel = pd.DataFrame(
+            {"peer": self.trend, "zeros": self.trend, "late": self.trend, "empty": np.nan},
+            index=self.dates,
+        )
+        panel.iloc[0, 1] = 0
+        panel.iloc[:10, 2] = np.nan
+        panel.iloc[30, 2] = np.nan
+        model = ETS(trend="multiplicative", seasonal="multiplicative", seasonal_periods=28)
+        forecast = model.fit(panel).predict(3).forecast
+        self.assertTrue(forecast["empty"].isna().all())
+        self.assertTrue((forecast[["peer", "zeros", "late"]] > 0).all().all())
+        expected = ETS(trend="multiplicative").fit(panel[["peer"]]).predict(3)
+        pd.testing.assert_series_equal(forecast.peer, expected.forecast.peer)
+        self.assertEqual(model.seasonal_periods, 28)
+        self.assertEqual(model.trend, "multiplicative")
+
+
 if __name__ == '__main__':
     unittest.main()
