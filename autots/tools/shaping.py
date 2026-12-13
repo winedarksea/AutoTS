@@ -75,22 +75,34 @@ def freq_to_timedelta(freq):
     """Working around pandas limitations."""
     freq = str(freq).split("-")[0]
     digits, nondigits = split_digits_and_non_digits(freq)
-    # 'month start' is being recognized as miliseconds here
-    if freq == "MS":
-        return pd.to_timedelta(28, units='D')
+    multiple = int(digits) if digits else 1
+    # Calendar frequencies have no fixed timedelta; approximate them as
+    # before (month = 28 days, year = 364 days), scaled by the multiple.
+    # This must happen before pd.to_timedelta, which parses "MS" (month
+    # start) as milliseconds and rejects the other calendar aliases.
+    calendar_days = {
+        "M": 28,
+        "MS": 28,
+        "ME": 28,
+        "Q": 84,
+        "QS": 84,
+        "QE": 84,
+        "Y": 364,
+        "YS": 364,
+        "YE": 364,
+        "A": 364,
+        "AS": 364,
+    }
+    if nondigits in calendar_days:
+        return pd.to_timedelta(calendar_days[nondigits] * multiple, unit='D')
     if not digits:
         freq = "1" + freq
     try:
         new_freq = pd.to_timedelta(freq)
     except Exception:
-        if "M" in freq:
-            new_freq = pd.to_timedelta(28, unit='D')
-        elif 'y' in freq.lower():
-            new_freq = pd.to_timedelta(364, unit='D')
-        else:
-            raise ValueError(
-                f"freq {freq} not recognized for to_timedelta. Please report this issue to AutoTS if found"
-            )
+        raise ValueError(
+            f"freq {freq} not recognized for to_timedelta. Please report this issue to AutoTS if found"
+        )
     return new_freq
 
 
