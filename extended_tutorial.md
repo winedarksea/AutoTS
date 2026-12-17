@@ -554,12 +554,43 @@ Simulation forecasting, described below, is where multiple promotional plans can
 Only a handful of models support adding regressors, and not all handle multiple regressors. 
 The way to provide regressors is in the `wide` style as a pd.Series/pd.Dataframe with a DatetimeIndex. 
 
-Don't know the future? Don't worry, the models can handle quite a lot of parallel time series, which is another way to add information. 
-Additional regressors can be passed through as additional time series to forecast as part of df_long. 
-Some models here can utilize the additional information they provide to help improve forecast quality. 
-To prevent forecast accuracy for considering these additional series too heavily, input series weights that lower or remove their forecast accuracy from consideration.
+**Historical covariates**
 
-*an example of regressors:*
+When future values are unavailable, include the historical measurements as an additional series. In long-format data, put observations for every series in the same value column and give each series its own ID. Use a multivariate model to learn across the series. AutoTS forecasts each input series and uses `weights` when scoring candidates. A lower weight gives the covariate's forecast less influence on model selection.
+
+This example uses precipitation as the forecast target and wind speed as a historical covariate.
+
+```python
+from autots import AutoTS, load_daily
+
+target = "USW00014771_PRCP"
+covariate = "USW00014771_WSF2"
+history = load_daily(long=True)
+history = history[history["series_id"].isin([target, covariate])]
+
+model = AutoTS(
+    forecast_length=7,
+    frequency="D",
+    model_list=["NVAR"],
+    transformer_list="superfast",
+    ensemble=None,
+    max_generations=0,
+    num_validations=0,
+    n_jobs=1,
+    verbose=-1,
+)
+model.fit(
+    history,
+    date_col="datetime",
+    id_col="series_id",
+    value_col="value",
+    weights={target: 1, covariate: 0.1},
+)
+forecast = model.predict().forecast[target]
+```
+
+**Known future regressors**
+
 ```python
 from autots.datasets import load_monthly
 from autots.tools.regressor import fake_regressor
