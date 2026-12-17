@@ -68,10 +68,14 @@ def _sk_outliers_observed_rows(df, method, method_params):
 
     Rows are dropped rather than filled because a block of identical filled values
     is an artificially dense cluster, which makes LOF flag the real points near it.
+    With multiple columns, partly missing rows do have to be filled. For LOF the
+    complete rows are then scored without them, for the same reason. Other methods
+    lose accuracy from the smaller sample instead, so use one fit for all rows.
     """
     has_data = df.notna().to_numpy()
     observed = df.loc[has_data.any(axis=1), has_data.any(axis=0)]
-    # only reached with multiple columns
+    complete = observed.notna().all(axis=1).to_numpy()
+    # only fills with multiple columns
     observed = observed.fillna(observed.median())
 
     flags = np.ones(len(df), dtype=int)
@@ -81,6 +85,18 @@ def _sk_outliers_observed_rows(df, method, method_params):
         res, observed_scores = sk_outliers(observed, method, method_params)
         flags[has_data.any(axis=1)] = res["anomaly"].to_numpy()
         scores[has_data.any(axis=1)] = observed_scores["anomaly_score"].to_numpy()
+        # LOF compares each point to its n_neighbors, so needs more rows than that
+        if (
+            method == "LOF"
+            and not complete.all()
+            and complete.sum() > method_params.get("n_neighbors", 20)
+        ):
+            res, complete_scores = sk_outliers(
+                observed[complete], method, method_params
+            )
+            complete_rows = np.flatnonzero(has_data.any(axis=1))[complete]
+            flags[complete_rows] = res["anomaly"].to_numpy()
+            scores[complete_rows] = complete_scores["anomaly_score"].to_numpy()
     return pd.DataFrame({"anomaly": flags}, index=df.index), pd.DataFrame(
         {"anomaly_score": scores}, index=df.index
     )

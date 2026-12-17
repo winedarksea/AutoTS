@@ -10,6 +10,7 @@ from autots.tools.transform import (
     GeneralTransformer,
 )
 from autots.tools.changepoints import ChangepointDetector
+from autots.evaluator.feature_detector.utils.gap_filling import bridge_long_gaps
 
 
 class TrendMixin:
@@ -36,6 +37,12 @@ class TrendMixin:
         """
         # final_residual already has seasonality + holidays removed by DatepartRegressionTransformer
         # We just need to ensure we're working with clean data
+        final_residual = bridge_long_gaps(
+            final_residual,
+            self.df_original.notna().reindex(
+                index=final_residual.index, columns=final_residual.columns
+            ),
+        )
         residual_for_level_shifts = final_residual.copy()
 
         # Optionally apply transformations before trend detection

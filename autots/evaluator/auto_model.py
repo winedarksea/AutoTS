@@ -22,7 +22,7 @@ from autots.models.ensemble import (
     parse_horizontal,
     is_mosaic,
 )
-from autots.tools.shaping import infer_frequency
+from autots.tools.shaping import infer_frequency, weighted_sample
 from autots.models.model_list import (
     no_params,
     recombination_approved,
@@ -858,8 +858,12 @@ class ModelPrediction(ModelObject):
             for x, y in transformations.items():
                 if y == "UpscaleDownscaleTransformer":
                     if params[x].get("mode") == "upscale":
-                        self.fore_len_increase = params[x]["factor"] + 1
-                        self.forecast_length_needed *= self.fore_len_increase
+                        block_size = params[x]["factor"] + 1
+                        # repeated upscaling compounds
+                        self.fore_len_increase = (
+                            self.fore_len_increase or 1
+                        ) * block_size
+                        self.forecast_length_needed *= block_size
         self.transformer_object = GeneralTransformer(
             **use_trans_params,
             n_jobs=self.n_jobs,
@@ -953,6 +957,7 @@ class ModelPrediction(ModelObject):
 
         transformationStartTime = datetime.datetime.now()
 
+        self.transformer_object.set_inverse_forecast_length(requested_length)
         df_forecast = self.transformer_object.inverse_transform(df_forecast)
 
         # CHECK Forecasts are proper length!
@@ -3102,13 +3107,15 @@ def NewGeneticTemplate(
         return new_template
     else:
         if max_results < 1:
-            return new_template.sample(
-                frac=max_results,
+            return weighted_sample(
+                new_template,
+                n=int(round(max_results * new_template.shape[0])),
                 weights=np.log(np.arange(new_template.shape[0]) + 2)[::-1] + 1,
             )
         else:
-            return new_template.sample(
-                max_results,
+            return weighted_sample(
+                new_template,
+                n=max_results,
                 weights=np.log(np.arange(new_template.shape[0]) + 2)[::-1] + 1,
             )
 

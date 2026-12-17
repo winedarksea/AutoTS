@@ -65,6 +65,21 @@ class SeasonalityMixin:
             holiday_splash_impacts_scaled,
         )
 
+    @staticmethod
+    def _refine_single_period(values, detected_period, step_days):
+        """Refine a lone FFT period, or drop it if 'common_fourier' already has it.
+
+        Duplicating its terms only adds variance.
+        """
+        period, strength = detected_period
+        period = FFT.refine_period(values, period)
+        generic_days = (7, 365.25) if step_days >= 0.75 else (1, 7, 365.25)
+        for generic_period in np.array(generic_days) / step_days:
+            # a quarter of FFT resolution, in frequency as that is what is uniform
+            if abs(1 / period - 1 / generic_period) < 0.25 / len(values):
+                return []
+        return [(period, strength)]
+
     def _fit_final_seasonality(
         self, df, holiday_regressors=None, level_shift_dates=None
     ):
@@ -110,6 +125,9 @@ class SeasonalityMixin:
         # regressors with period-specific Fourier features.
         self.detected_seasonal_periods = None
         self._adaptive_n_obs = None
+        self._adaptive_step_days = float(
+            df.index.to_series().diff().median() / pd.Timedelta(days=1)
+        )
         self._seasonal_offset = None
         if seasonality_params.get('datepart_method') == 'adaptive_fourier':
             try:
@@ -121,6 +139,10 @@ class SeasonalityMixin:
                     detected = fft_model.detect_dominant_periods(
                         min_period=3, max_periods=5, power_threshold=0.1
                     )
+                    if len(detected) == 1:
+                        detected = self._refine_single_period(
+                            fft_input[nan_mask], detected[0], self._adaptive_step_days
+                        )
                 else:
                     detected = []
 
@@ -128,7 +150,11 @@ class SeasonalityMixin:
                     self.detected_seasonal_periods = detected
                     self._adaptive_n_obs = len(df.index)
                     adaptive_features = build_adaptive_fourier_features(
-                        df.index, detected, max_order=12, n_obs=self._adaptive_n_obs
+                        df.index,
+                        detected,
+                        max_order=12,
+                        n_obs=self._adaptive_n_obs,
+                        step_days=self._adaptive_step_days,
                     )
                     if regressor is not None:
                         regressor = pd.concat([regressor, adaptive_features], axis=1)

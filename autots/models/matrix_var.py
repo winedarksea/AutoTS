@@ -28,7 +28,13 @@ def rrvar(data, R, pred_step, maxiter=100):
     V = np.random.randn(R, N)
     X1_pinv = np.linalg.pinv(np.nan_to_num(X1))
     for it in range(maxiter):
+        V_scale = np.abs(V).max()
+        if V_scale > 0:
+            V = V / V_scale
         W = X2 @ np.linalg.pinv((V @ X1))
+        # some LAPACK builds never return from an SVD of non-finite values
+        if not np.isfinite(W).all():
+            raise ValueError("RRVAR ALS produced non-finite factors")
         V = np.linalg.pinv(W) @ X2 @ X1_pinv
     mat = np.append(data, np.zeros((N, pred_step)), axis=1)
     for s in range(pred_step):

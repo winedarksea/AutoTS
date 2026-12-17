@@ -528,8 +528,8 @@ def ets_degrade_args_for_series(current_series, args):
 
     Why: statsmodels cannot fit a seasonal model with fewer than two full cycles, and
     multiplicative components are undefined for values <= 0. Fitting those anyway fails,
-    and the per-series failure fallback then returns zeros. Degrading first keeps a real
-    forecast. Other columns keep the configured model because each gets its own copy.
+    and the per-series failure fallback then only repeats the last value. Degrading
+    first keeps a real forecast. Other columns keep the configured model because each gets its own copy.
     """
     series_args = dict(args)
     values = current_series.to_numpy(dtype=float, na_value=np.nan)
@@ -816,7 +816,9 @@ def last_value_fallback_forecast(current_series, test_index, alpha=0.1):
     horizon = np.arange(1, len(test_index) + 1)
     last_value = observed.iloc[-1] if len(observed) else np.nan
     step_std = observed.diff().std() if len(observed) > 2 else 0.0
-    margin = NormalDist().inv_cdf(1 - alpha / 2) * step_std * np.sqrt(horizon)
+    # an interval of 1.0 has no finite quantile, so the widest used is about 6 sigma
+    quantile = min(1 - alpha / 2, 1 - 1e-9)
+    margin = NormalDist().inv_cdf(quantile) * step_std * np.sqrt(horizon)
     forecast = pd.Series(last_value, index=test_index, dtype=float)
     return forecast, forecast - margin, forecast + margin
 

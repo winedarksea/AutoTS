@@ -1198,6 +1198,13 @@ class AutoTS(object):
             missing_dates = self.df_wide_numeric.index.difference(
                 future_regressor.index
             )
+            if len(missing_dates) == self.df_wide_numeric.shape[0]:
+                raise ValueError(
+                    "future_regressor has no dates in common with the training data. "
+                    f"Training dates start {self.df_wide_numeric.index[:2].tolist()} and "
+                    f"future_regressor dates start {future_regressor.index[:2].tolist()}. "
+                    "Check for timezone or month start/end differences."
+                )
             if len(missing_dates) > 0:
                 warnings.warn(
                     f"future_regressor is missing {len(missing_dates)} of "

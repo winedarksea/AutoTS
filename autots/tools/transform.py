@@ -8592,6 +8592,16 @@ class GeneralTransformer(object):
             )
             return EmptyTransformer()
 
+    def set_inverse_forecast_length(self, forecast_length):
+        """Set the forecast length `inverse_transform` returns, without refitting.
+
+        Only for transformers whose inverse output length depends on it. The others,
+        and self.forecast_length, use it as a fit parameter and so are left alone.
+        """
+        for transformer in self.transformers.values():
+            if isinstance(transformer, UpscaleDownscaleTransformer):
+                transformer.forecast_length = forecast_length
+
     def _first_fit(self, df):
         # fill NaN
         df = self.fill_na(df)

@@ -60,7 +60,8 @@ class AnomalyDetector(object):
                 Pass None to disable transforms.
             forecast_params (dict): used to backcast and identify 'unforecastable' values, required only for predict_interval method
             method_params (dict): parameters specific to the method, use `.get_new_params()` to see potential models
-            eval_periods (int): only use this length tail of data, currently only implemented for forecast_params forecasting if used
+            eval_period (int): only use this length tail of data, currently only implemented for forecast_params forecasting if used.
+                `anomalies` and `scores` then cover only that tail. The full history is used if this is not shorter than it.
             isolated_only (bool): if True, only standalone anomalies reported
             n_jobs (int): multiprocessing jobs, used by some methods
 
@@ -109,21 +110,26 @@ class AnomalyDetector(object):
             else:
                 self.df_anomaly = transformed_df
 
+        eval_period = self.eval_period
+        if eval_period is not None and eval_period >= len(self.df_anomaly):
+            # the tail is all of the data, which back_forecast only accepts as None
+            eval_period = None
+
         if self.forecast_params is not None:
             backcast = back_forecast(
                 self.df_anomaly,
                 n_splits=self.method_params.get("n_splits", "auto"),
                 forecast_length=self.method_params.get("forecast_length", 4),
                 frequency="infer",
-                eval_periods=self.eval_period,
+                eval_periods=eval_period,
                 prediction_interval=self.method_params.get("prediction_interval", 0.9),
                 **self.forecast_params,
             )
             # don't difference for prediction_interval
             if self.method not in ["prediction_interval"]:
-                if self.eval_period is not None:
+                if eval_period is not None:
                     self.df_anomaly = (
-                        self.df_anomaly.tail(self.eval_period) - backcast.forecast
+                        self.df_anomaly.tail(eval_period) - backcast.forecast
                     )
                 else:
                     self.df_anomaly = self.df_anomaly - backcast.forecast
@@ -137,8 +143,8 @@ class AnomalyDetector(object):
 
         if self.method in ["prediction_interval"]:
             df_for_limits = self.df_anomaly
-            if self.eval_period is not None:
-                df_for_limits = self.df_anomaly.tail(self.eval_period)
+            if eval_period is not None:
+                df_for_limits = self.df_anomaly.tail(eval_period)
             self.anomalies, self.scores = limits_to_anomalies(
                 df_for_limits,
                 output=self.output,
@@ -153,7 +159,7 @@ class AnomalyDetector(object):
                 method=self.method,
                 transform_dict=self.transform_dict,
                 method_params=self.method_params,
-                eval_period=self.eval_period,
+                eval_period=eval_period,
                 n_jobs=self.n_jobs,
             )
         if self.isolated_only:
@@ -179,7 +185,13 @@ class AnomalyDetector(object):
                 "Call `detect(df)` or provide `df` before removing anomalies."
             )
         df_clean = self.df.copy()
-        df_clean = df_clean[self.anomalies != -1]
+        # rows outside of eval_period were not assessed, so they are kept
+        is_anomaly = (self.anomalies == -1).reindex(df_clean.index, fill_value=False)
+        if self.output == "univariate":
+            # one flag per timestamp, applied to every series
+            df_clean.loc[is_anomaly.iloc[:, 0].to_numpy()] = np.nan
+        else:
+            df_clean = df_clean.mask(is_anomaly)
         if fillna is not None:
             df_clean = FillNA(df_clean, method=fillna, window=10)
         return df_clean

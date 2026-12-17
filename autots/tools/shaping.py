@@ -132,12 +132,15 @@ def df_cleanup(
             print(f"Warning, series ids are not unique: {df_wide.columns[dupes]}")
 
     # isnull() does not catch inf
-    inf_mask = df_wide.isin([np.inf, -np.inf])
-    if inf_mask.to_numpy().any():
+    values = df_wide.to_numpy()
+    if np.issubdtype(values.dtype, np.number):
+        # much faster than isin on wide data
+        inf_mask = np.isinf(values)
+    else:
+        inf_mask = df_wide.isin([np.inf, -np.inf]).to_numpy()
+    if inf_mask.any():
         if verbose >= 0:
-            print(
-                f"{int(inf_mask.to_numpy().sum())} infinite values in input data treated as NaN"
-            )
+            print(f"{int(inf_mask.sum())} infinite values in input data treated as NaN")
         df_wide = df_wide.mask(inf_mask)
 
     # infer frequency
@@ -416,6 +419,23 @@ class NumericTransformer(object):
         return df
 
 
+def weighted_sample(df, n: int, weights, random_state=None, axis: int = 0):
+    """Weighted sample without replacement, for weights of any skew.
+
+    pandas 3 `df.sample` raises if any n * weight / sum(weights) > 1. This draws
+    sequentially, the same as (and giving identical samples to) pandas < 3.
+
+    Args:
+        random_state (int): seed, or None to use the global numpy random state
+    """
+    weights = np.nan_to_num(np.asarray(weights, dtype=float))
+    rng = np.random if random_state is None else np.random.RandomState(random_state)
+    chosen = rng.choice(
+        df.shape[axis], size=int(n), replace=False, p=weights / weights.sum()
+    )
+    return df.take(chosen, axis=axis)
+
+
 def subset_series(df, weights, n: int = 1000, random_state: int = 2020):
     """Return a sample of time series.
 
@@ -432,10 +452,9 @@ def subset_series(df, weights, n: int = 1000, random_state: int = 2020):
     if n > df.shape[1]:
         return df
     else:
-        df = df.sample(
-            n, axis=1, random_state=random_state, replace=False, weights=weights
+        return weighted_sample(
+            df, n=n, weights=weights, random_state=random_state, axis=1
         )
-        return df
 
 
 def simple_train_test_split(

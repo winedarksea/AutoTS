@@ -918,7 +918,7 @@ def fourier_df(DTindex, seasonality, order=10, t=None, history_days=None):
 
 
 def build_adaptive_fourier_features(
-    DTindex, detected_periods, max_order=12, n_obs=None
+    DTindex, detected_periods, max_order=12, n_obs=None, step_days=1.0
 ):
     """Build Fourier features using FFT-detected dominant periods.
 
@@ -934,6 +934,8 @@ def build_adaptive_fourier_features(
         Number of observations used to size the harmonic order. Pass the
         training length when building features for a forecast index so the
         columns match those used at fit time. Defaults to ``len(DTindex)``.
+    step_days : float, optional
+        Days per observation in training, as detected periods are in observations.
 
     Returns
     -------
@@ -943,8 +945,8 @@ def build_adaptive_fourier_features(
     if not detected_periods:
         return pd.DataFrame(index=DTindex)
 
-    t = (DTindex - pd.Timestamp(origin_ts)).days
-    t_arr = np.asarray(t, dtype=float)
+    t = (DTindex - pd.Timestamp(origin_ts)) / pd.Timedelta(days=1)
+    t_arr = np.asarray(t, dtype=float) / step_days
     seasonal_list = []
     period_labels = []
     if n_obs is None:

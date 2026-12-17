@@ -656,15 +656,20 @@ class EventRiskForecast(object):
 
     @staticmethod
     def generate_historic_risk_array(df, limit, direction="upper"):
-        """Given a df and a limit, returns a 0/1 array of whether limit was equaled or exceeded."""
+        """Given a df and a limit, returns a 0/1 array of whether limit was equaled or exceeded.
+
+        Risk is NaN where the limit is NaN, as when a back_forecast chunk failed.
+        """
         if direction == "upper":
-            return (df >= limit).astype(int)
+            risk = (df >= limit).astype(int)
         elif direction == "lower":
-            return (df <= limit).astype(int)
+            risk = (df <= limit).astype(int)
         else:
             raise ValueError(
                 f"arg `direction`: {direction} not recognized in generate_risk_array"
             )
+        unknown = np.isnan(np.asarray(limit, dtype=float))
+        return risk.where(~unknown) if unknown.any() else risk
 
     def predict(self):
         """Returns forecast upper, lower risk probability arrays for input limits."""

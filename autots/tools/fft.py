@@ -233,6 +233,31 @@ class FFT(object):
             results.append((period, rel_strength))
         return results
 
+    @staticmethod
+    def refine_period(values, period, grid_size=81):
+        """Refine a period from `detect_dominant_periods` to finer than FFT resolution.
+
+        FFT only tests n / k, so on 900 days a 30.44 day cycle is found as 30.0, which
+        is enough to drift out of phase. This searches within one frequency bin.
+
+        Args:
+            values (np.array): the (n observations, n series) used for fit, no NaN
+            period (float): detected period, in steps
+        """
+        n_obs = values.shape[0]
+        # centered, so a linear trend is removed independently of the mean
+        steps = np.arange(n_obs) - (n_obs - 1) / 2
+        centered = values - values.mean(axis=0)
+        centered = centered - np.outer(steps, steps @ centered / (steps @ steps))
+        # equal weight per series
+        centered = centered / np.maximum(centered.std(axis=0), 1e-9)
+        frequencies = 1 / period + np.linspace(-1, 1, grid_size) / n_obs
+        # at least one full cycle, and no faster than Nyquist
+        frequencies = frequencies[(frequencies >= 1 / n_obs) & (frequencies <= 0.5)]
+        waves = np.exp(-2j * np.pi * np.outer(frequencies, steps))
+        power = (np.abs(waves @ centered) ** 2).sum(axis=1)
+        return float(1 / frequencies[power.argmax()])
+
     def generate_harmonics_dataframe(self, forecast_length=0):
         extended_m = self.m + forecast_length
         harmonics_data = np.zeros((extended_m, len(self.use_idx) * 2))

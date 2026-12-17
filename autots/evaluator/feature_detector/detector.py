@@ -389,6 +389,7 @@ class TimeSeriesFeatureDetector(
         self.series_types = {}
         self.detected_seasonal_periods = None
         self._adaptive_n_obs = None
+        self._adaptive_step_days = 1.0
         self._seasonal_offset = None
         self._seasonality_changepoints = {}
         self._holiday_regressors_temp = None
@@ -685,6 +686,7 @@ class TimeSeriesFeatureDetector(
                     detected_periods,
                     max_order=12,
                     n_obs=getattr(self, '_adaptive_n_obs', None),
+                    step_days=getattr(self, '_adaptive_step_days', 1.0),
                 )
                 if future_reg is not None:
                     future_reg = pd.concat([future_reg, adaptive_features], axis=1)
