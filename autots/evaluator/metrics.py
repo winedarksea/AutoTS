@@ -285,7 +285,8 @@ def mda(A, F):
 
     X = np.nan_to_num(np.diff(A, axis=0))
     Y = np.nan_to_num(np.diff(F, axis=0))
-    return np.sum(np.sign(X) == np.sign(Y), axis=0) / F.shape[0]
+    # n rows give n - 1 changes, so dividing by n would cap a perfect score below 1
+    return np.sum(np.sign(X) == np.sign(Y), axis=0) / X.shape[0]
 
 
 def rps(predictions, observed):

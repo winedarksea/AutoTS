@@ -108,7 +108,10 @@ class FormattingMixin:
 
             # Calculate noise metrics
             seasonality_series = seasonality_component[series_name]
-            noise_series = noise_component[series_name]
+            # At unobserved points noise is an artifact of imputation.
+            noise_series = noise_component[series_name].where(
+                self.df_original[series_name].notna()
+            )
             # Include trend, level shift, seasonality, and holidays in signal
             signal_series = (
                 trend_component[series_name]
@@ -400,8 +403,13 @@ class FormattingMixin:
         return mapping
 
     def _date_to_day_offset(self, date):
-        base = self.date_index[0]
-        return int((pd.Timestamp(date) - pd.Timestamp(base)).days)
+        """Days since the first date: int when whole, else float (sub-daily data).
+
+        Truncating to whole days would merge distinct hourly events.
+        """
+        offset = pd.Timestamp(date) - pd.Timestamp(self.date_index[0])
+        days = offset / pd.Timedelta(days=1)
+        return int(days) if days.is_integer() else float(days)
 
     def _reconstruct_from_template(self):
         if self.template is None:

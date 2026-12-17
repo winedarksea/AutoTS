@@ -8,6 +8,7 @@ import gc
 import sys
 import time
 import traceback as tb
+import warnings
 import numpy as np
 import pandas as pd
 
@@ -19,6 +20,7 @@ from autots.tools.shaping import (
     simple_train_test_split,
     NumericTransformer,
     clean_weights,
+    inverse_mean_weights,
     infer_frequency,
     freq_to_timedelta,
 )
@@ -1149,7 +1151,7 @@ class AutoTS(object):
             elif weights == 'max':
                 weights = df_wide_numeric.max(axis=0).to_dict()
             elif weights == "inverse_mean":
-                weights = (1 / df_wide_numeric.mean(axis=0)).to_dict()
+                weights = inverse_mean_weights(df_wide_numeric).to_dict()
         # clean up series weighting input
         weights = clean_weights(weights, df_wide_numeric.columns, self.verbose)
         self.weights = weights
@@ -1192,15 +1194,22 @@ class AutoTS(object):
             if not isinstance(future_regressor.index, pd.DatetimeIndex):
                 # should be same length as history as this is not yet the predict step
                 future_regressor.index = df_wide_numeric.index
-            # test shape
-            if future_regressor.shape[0] != self.df_wide_numeric.shape[0]:
-                print(
-                    "future_regressor row count does not match length of training data"
+            # compare dates, not row counts: equal lengths can still be misaligned
+            missing_dates = self.df_wide_numeric.index.difference(
+                future_regressor.index
+            )
+            if len(missing_dates) > 0:
+                warnings.warn(
+                    f"future_regressor is missing {len(missing_dates)} of "
+                    f"{self.df_wide_numeric.shape[0]} training dates, between "
+                    f"{missing_dates[0]} and {missing_dates[-1]}. These are filled with 0.",
+                    RuntimeWarning,
+                    stacklevel=2,
                 )
+            if not future_regressor.index.equals(self.df_wide_numeric.index):
                 future_regressor = future_regressor.reindex(
                     self.df_wide_numeric.index, fill_value=0
                 )
-                time.sleep(2)
 
             # handle any non-numeric data, crudely
             self.regr_num_trans = NumericTransformer(verbose=self.verbose)
@@ -1271,7 +1280,8 @@ class AutoTS(object):
             future_regressor (numpy.Array): single external regressor matching train.index
             weights (dict): {'colname1': 2, 'colname2': 5} - increase importance of a series in metric evaluation. Any left blank assumed to have weight of 1.
                 pass the alias 'mean' as a str ie `weights='mean'` to automatically use the mean value of a series as its weight
-                available aliases: mean, median, min, max
+                'inverse_mean' does the opposite, using 1 / mean absolute value, so that large scale series do not dominate
+                available aliases: mean, median, min, max, inverse_mean
             result_file (str): results saved on each new generation. Does not include validation rounds.
                 ".csv" save model results table.
                 ".pickle" saves full object, including ensemble information.

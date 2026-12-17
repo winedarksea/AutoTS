@@ -908,7 +908,9 @@ class TimeSeriesFeatureDetector(
 
     def _prepare_data(self, df):
         """Prepare and standardize input data."""
-        df_numeric = df.astype(float).copy().sort_index()
+        df_numeric = df.astype(float).sort_index()
+        # inf makes the scaler reject the whole frame, so treat it as missing
+        df_numeric = df_numeric.replace([np.inf, -np.inf], np.nan)
         self.df_original = df_numeric
         self.date_index = df_numeric.index
 
@@ -1673,12 +1675,16 @@ class TimeSeriesFeatureDetector(
         # Add shared events if in univariate mode
         if self.detection_mode == 'univariate':
             shared = {}
-            # shared_events stores integer day offsets from the first date.
+            # shared_events stores day offsets from the first date, fractional for
+            # sub-daily data; rounding undoes float error in the fraction.
             base_date = pd.Timestamp(self.date_index[0])
             for event_key in ('anomalies', 'level_shifts'):
                 offsets = self.shared_events.get(event_key) or []
                 filtered = _filter_by_date(
-                    [(base_date + pd.Timedelta(days=int(off)),) for off in offsets]
+                    [
+                        (base_date + pd.Timedelta(days=off).round('s'),)
+                        for off in offsets
+                    ]
                 )
                 if filtered:
                     shared[event_key] = [{'date': ev[0].isoformat()} for ev in filtered]

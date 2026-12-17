@@ -115,7 +115,7 @@ class AnomalyDetector(object):
                 n_splits=self.method_params.get("n_splits", "auto"),
                 forecast_length=self.method_params.get("forecast_length", 4),
                 frequency="infer",
-                eval_period=self.eval_period,
+                eval_periods=self.eval_period,
                 prediction_interval=self.method_params.get("prediction_interval", 0.9),
                 **self.forecast_params,
             )

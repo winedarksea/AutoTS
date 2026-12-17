@@ -276,8 +276,37 @@ class AnomalyMixin:
         copy a neighbouring day's seasonality into the anomaly point.
         """
         baseline = baseline.reindex(index=df.index, columns=df.columns).fillna(0.0)
-        cleaned_residual = self.anomaly_detector.transform(df - baseline)
-        return baseline + cleaned_residual.reindex(index=df.index, columns=df.columns)
+        cleaned_residual = self.anomaly_detector.transform(df - baseline).reindex(
+            index=df.index, columns=df.columns
+        )
+        cleaned_residual = self._steady_fill_long_gaps(cleaned_residual, df.notna())
+        return baseline + cleaned_residual
+
+    @staticmethod
+    def _steady_fill_long_gaps(residual, observed, min_gap=7, window=15):
+        """Hold the local median level across runs of ``min_gap``+ unobserved points.
+
+        A plain forward fill repeats one day's noise across the whole gap, which level
+        shift and trend detection then read as a real step. Holding a level, rather
+        than interpolating, keeps a shift that happened inside the gap a step. Shorter
+        gaps and series with no observations keep the fill they already have.
+        """
+        if observed.to_numpy().all():
+            return residual
+        missing = ~observed
+        gap_length = missing.apply(
+            lambda flags: flags.groupby((~flags).cumsum()).transform('sum')
+        )
+        local_level = (
+            residual.where(observed)
+            .rolling(window, center=True, min_periods=1)
+            .median()
+            .where(observed)
+            .ffill()
+            .bfill()
+        )
+        long_gap = missing & (gap_length >= min_gap) & local_level.notna()
+        return residual.where(~long_gap, local_level)
 
     def _analyze_noise(
         self,
@@ -359,8 +388,9 @@ class AnomalyMixin:
         finite_mask = np.isfinite(values)
         if finite_mask.sum() < 30:
             return []
-        series = pd.Series(values, index=noise_series.index).interpolate(
-            limit_direction='both'
+        # Keep gaps as NaN
+        series = pd.Series(
+            np.where(finite_mask, values, np.nan), index=noise_series.index
         )
 
         n = len(series)
@@ -417,10 +447,9 @@ class AnomalyMixin:
     @staticmethod
     def _lag1_autocorrelation(values):
         arr = np.asarray(values, dtype=float).reshape(-1)
-        mask = np.isfinite(arr)
-        arr = arr[mask]
-        if arr.size < 3:
+        if np.isfinite(arr).sum() < 3:
             return 0.0
+        # _safe_correlation drops non-finite pairs
         return AnomalyMixin._safe_correlation(arr[:-1], arr[1:])
 
     @staticmethod

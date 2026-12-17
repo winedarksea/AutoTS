@@ -8,6 +8,7 @@ For example: exog, exog_oos, and exog_fc all sometimes mean the same thing
 import datetime
 import warnings
 import random
+from statistics import NormalDist
 import numpy as np
 import pandas as pd
 from autots.models.base import ModelObject, PredictionObject
@@ -707,11 +708,13 @@ class ETS(ModelObject):
                     )
                     esPred = pd.Series(np.asarray(esPred), index=test_index)
                 except Exception as e:
-                    # this error handling is meant for horizontal ensembles where it will only then be needed for select series
-                    if args['verbose'] > 1:
-                        print(f"ETS failed on {series_name} with {repr(e)}")
-                    esPred = pd.Series(
-                        (np.zeros((args["forecast_length"],))), index=test_index
+                    # one unfittable series shouldn't fail the rest of the batch
+                    if args['verbose'] > 0:
+                        print(
+                            f"ETS failed on {series_name}, using its last value: {repr(e)}"
+                        )
+                    esPred, _, _ = last_value_fallback_forecast(
+                        current_series, test_index
                     )
             esPred.name = series_name
             return esPred
@@ -800,6 +803,24 @@ class ETS(ModelObject):
         return parameter_dict
 
 
+def last_value_fallback_forecast(current_series, test_index, alpha=0.1):
+    """Random walk forecast for a series whose own model fit failed.
+
+    Zeros would pass the finite forecast check while being far from the series' level.
+    A series with no observations returns NaN.
+
+    Returns:
+        (forecast, lower_forecast, upper_forecast) as pd.Series
+    """
+    observed = pd.Series(current_series).astype(float).dropna()
+    horizon = np.arange(1, len(test_index) + 1)
+    last_value = observed.iloc[-1] if len(observed) else np.nan
+    step_std = observed.diff().std() if len(observed) > 2 else 0.0
+    margin = NormalDist().inv_cdf(1 - alpha / 2) * step_std * np.sqrt(horizon)
+    forecast = pd.Series(last_value, index=test_index, dtype=float)
+    return forecast, forecast - margin, forecast + margin
+
+
 def arima_seek_the_oracle(current_series, args, series):
     try:
         with warnings.catch_warnings():
@@ -826,15 +847,14 @@ def arima_seek_the_oracle(current_series, args, series):
             cforecast = outer_forecasts.summary_frame()['mean']
             clower_forecast = outer_forecasts_df.iloc[:, 0]
             cupper_forecast = outer_forecasts_df.iloc[:, 1]
-    except Exception:
-        cforecast = pd.Series(
-            np.zeros((args['forecast_length'],)), index=args['test_index']
-        )
-        clower_forecast = pd.Series(
-            np.zeros((args['forecast_length'],)), index=args['test_index']
-        )
-        cupper_forecast = pd.Series(
-            np.zeros((args['forecast_length'],)), index=args['test_index']
+    except Exception as e:
+        # one unfittable series shouldn't fail the rest of the batch
+        if args['verbose'] > 0:
+            print(
+                f"ARIMA failed on {current_series.name}, using its last value: {repr(e)}"
+            )
+        cforecast, clower_forecast, cupper_forecast = last_value_fallback_forecast(
+            current_series, args['test_index'], alpha=args['alpha']
         )
     cforecast.name = current_series.name
     clower_forecast.name = current_series.name

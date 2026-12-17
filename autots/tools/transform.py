@@ -8427,7 +8427,13 @@ class GeneralTransformer(object):
             # dropped upstream); np.min has no identity for them, and there is nothing to fill
             values = df.to_numpy()
             try:
-                self.nan_flag = bool(values.size) and bool(np.isnan(np.min(values)))
+                # min propagates NaN and catches -inf, max catches +inf
+                self.nan_flag = bool(values.size) and not (
+                    np.isfinite(np.min(values)) and np.isfinite(np.max(values))
+                )
+                if self.nan_flag and self.fillna is not None:
+                    # fill methods only look for NaN, so inf would pass through them
+                    df = df.replace([np.inf, -np.inf], np.nan)
             except (TypeError, ValueError):  # non-numeric dtypes: let FillNA decide
                 self.nan_flag = True
         else:

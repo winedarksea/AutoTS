@@ -124,7 +124,7 @@ class SeasonalityMixin:
                 else:
                     detected = []
 
-                if len(detected) >= 2:
+                if detected:
                     self.detected_seasonal_periods = detected
                     self._adaptive_n_obs = len(df.index)
                     adaptive_features = build_adaptive_fourier_features(
@@ -135,8 +135,12 @@ class SeasonalityMixin:
                     else:
                         regressor = adaptive_features
                     # 'simple_3' includes an unscaled epoch (Julian date) column that
-                    # stalls linear solvers and folds trend into seasonality.
-                    seasonality_params['datepart_method'] = 'recurring'
+                    # stalls linear solvers and can fold trend into seasonality.
+                    # One dominant peak can hide weaker weekly/yearly cycles under the
+                    # power threshold, so keep the generic Fourier terms in that case.
+                    seasonality_params['datepart_method'] = (
+                        'recurring' if len(detected) >= 2 else 'common_fourier'
+                    )
                 else:
                     seasonality_params['datepart_method'] = 'common_fourier'
             except Exception:

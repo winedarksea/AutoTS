@@ -927,6 +927,10 @@ class ModelPrediction(ModelObject):
         return self
 
     def predict(self, forecast_length=None, future_regressor=None):
+        # the inverse transform returns to this length, even when upscaling
+        requested_length = (
+            self.forecast_length if forecast_length is None else forecast_length
+        )
         if forecast_length is None:
             forecast_length = self.forecast_length_needed
         elif self.fore_len_increase:
@@ -952,9 +956,9 @@ class ModelPrediction(ModelObject):
         df_forecast = self.transformer_object.inverse_transform(df_forecast)
 
         # CHECK Forecasts are proper length!
-        if df_forecast.forecast.shape[0] < self.forecast_length:
+        if df_forecast.forecast.shape[0] != requested_length:
             raise ValueError(
-                f"Model {self.model_str} returned improper forecast_length. Returned: {df_forecast.forecast.shape[0]} and requested: {self.forecast_length}"
+                f"Model {self.model_str} returned improper forecast_length. Returned: {df_forecast.forecast.shape[0]} and requested: {requested_length}"
             )
 
         if df_forecast.forecast.shape[1] != self.df.shape[1]:
@@ -3176,9 +3180,9 @@ def validation_aggregation(
         'made': 'mean',
         'mage': 'mean',
         'custom': 'mean',
-        'underestimate': 'sum',
+        'underestimate': 'mean',
         'mle': 'mean',
-        'overestimate': 'sum',
+        'overestimate': 'mean',
         'imle': 'mean',
         'spl': 'mean',
         'containment': 'mean',
@@ -3247,10 +3251,9 @@ def validation_aggregation(
         drop=False
     )
     if df_train is not None:
-        scaler = df_train.mean(axis=0)
-        scaler[scaler == 0] == np.nan
-        scaler = scaler.fillna(df_train.max(axis=0))
-        scaler[scaler == 0] == 1
+        # abs: a negative-mean series must not report a negative MAPE
+        scaler = df_train.mean(axis=0).abs().replace(0, np.nan)
+        scaler = scaler.fillna(df_train.abs().max(axis=0)).replace(0, 1)
         per_series = (
             (validation_results.per_series_mae.groupby(level=0).max()) / scaler * 100
         )
@@ -3817,7 +3820,7 @@ def back_forecast(
 
     This actually forecasts on historical data, these are not fit model values as are often returned by other packages.
     As such, this will be slower, but more representative of real world model performance.
-    There may be jumps in data between chunks.
+    There may be jumps in data between chunks. Chunks where the model failed are NaN.
 
     Args are same as for model_forecast except...
     n_splits(int): how many pieces to split data into. Pass 2 for fastest, or "auto" for best accuracy
@@ -3825,7 +3828,7 @@ def back_forecast(
     Returns a standard prediction object (access .forecast, .lower_forecast, .upper_forecast)
 
     Args:
-        eval_period (int): if passed, only returns results for this many time steps of recent history
+        eval_periods (int): if passed, only returns results for this many time steps of recent history
     """
     df_train_shape = df.index.shape[0]
     if eval_periods is not None:
@@ -3919,10 +3922,10 @@ def back_forecast(
             b_forecast_up = pd.concat([b_forecast_up, b_df])
             b_forecast_low = pd.concat([b_forecast_low, b_df])
 
-    # interpolation may hide errors in backcast
-    df_forecast.forecast = b_forecast.interpolate('linear')
-    df_forecast.upper_forecast = b_forecast_up.interpolate('linear')
-    df_forecast.lower_forecast = b_forecast_low.interpolate('linear')
+    # failed splits stay NaN
+    df_forecast.forecast = b_forecast
+    df_forecast.upper_forecast = b_forecast_up
+    df_forecast.lower_forecast = b_forecast_low
     return df_forecast
 
 

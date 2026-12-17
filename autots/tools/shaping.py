@@ -131,6 +131,15 @@ def df_cleanup(
         if sum(dupes) > 0:
             print(f"Warning, series ids are not unique: {df_wide.columns[dupes]}")
 
+    # isnull() does not catch inf
+    inf_mask = df_wide.isin([np.inf, -np.inf])
+    if inf_mask.to_numpy().any():
+        if verbose >= 0:
+            print(
+                f"{int(inf_mask.to_numpy().sum())} infinite values in input data treated as NaN"
+            )
+        df_wide = df_wide.mask(inf_mask)
+
     # infer frequency
     if frequency == 'infer':
         inferred_freq = infer_frequency(df_wide)
@@ -477,6 +486,22 @@ Check model.df_wide_numeric to make sure data was imported correctly.
     if (verbose >= 0) and ((test.isnull().sum(axis=0) / test.shape[0]).max() > 0.9):
         print("One or more series is 90% or more NaN in this test split")
     return train.copy(), test.copy()
+
+
+def inverse_mean_weights(df):
+    """Weight each series by 1 / mean(abs(values)), so all scales count about equally.
+
+    The plain mean is not a measure of scale when values change sign: it cancels to
+    (nearly) zero and that series' weight swamps or breaks every weighted metric.
+    Same as 1 / mean for series which do not change sign, as weights are made positive.
+
+    All-zero series have no scale, and receive the median weight of the others.
+    All-NaN series stay NaN, as they do for the other weight aliases.
+    """
+    scale = df.abs().mean(axis=0)
+    weights = 1 / scale.where(scale != 0)
+    typical_weight = weights.median() if weights.notna().any() else 1.0
+    return weights.mask(scale == 0, typical_weight)
 
 
 def clean_weights(weights, series, verbose=0):

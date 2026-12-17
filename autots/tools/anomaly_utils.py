@@ -59,8 +59,37 @@ from autots.tools.autoencoder import (
 )
 
 
+# sklearn raises on NaN for these
+_nan_rejecting_sk_methods = ("LOF", "OneClassSVM", "GaussianMixture")
+
+
+def _sk_outliers_observed_rows(df, method, method_params):
+    """Fit on observed rows only. Unobserved rows return not anomalous, NaN score.
+
+    Rows are dropped rather than filled because a block of identical filled values
+    is an artificially dense cluster, which makes LOF flag the real points near it.
+    """
+    has_data = df.notna().to_numpy()
+    observed = df.loc[has_data.any(axis=1), has_data.any(axis=0)]
+    # only reached with multiple columns
+    observed = observed.fillna(observed.median())
+
+    flags = np.ones(len(df), dtype=int)
+    scores = np.full(len(df), np.nan)
+    # sklearn's minimum sample size
+    if len(observed) >= max(2, method_params.get("n_components", 1)):
+        res, observed_scores = sk_outliers(observed, method, method_params)
+        flags[has_data.any(axis=1)] = res["anomaly"].to_numpy()
+        scores[has_data.any(axis=1)] = observed_scores["anomaly_score"].to_numpy()
+    return pd.DataFrame({"anomaly": flags}, index=df.index), pd.DataFrame(
+        {"anomaly_score": scores}, index=df.index
+    )
+
+
 def sk_outliers(df, method, method_params={}):
     """scikit-learn outlier methods wrapper."""
+    if method in _nan_rejecting_sk_methods and df.isna().to_numpy().any():
+        return _sk_outliers_observed_rows(df, method, method_params)
     if method in ["IsolationForest", "isolation_forest"]:
         model = IsolationForest(n_jobs=1, **method_params)  # n_estimators=200
         res = model.fit_predict(df)
