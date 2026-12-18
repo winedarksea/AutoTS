@@ -285,6 +285,19 @@ class TestMetrics(unittest.TestCase):
         pred_avg_metrics = output_res.avg_metrics.round(3)
         self.assertEqual(pred_avg_metrics["custom"], 0.0)
 
+    def test_per_timestamp_errors_default_to_equal_weights(self):
+        actual = pd.DataFrame({'a': [1, 2, 3], 'b': [3, 2, 1]})
+        forecast = pd.DataFrame({'a': [1, 2, 1], 'b': [1, 2, 3]})
+        prediction = PredictionObject(
+            forecast=forecast,
+            upper_forecast=forecast + 2,
+            lower_forecast=forecast - 2,
+        )
+        prediction.evaluate(actual, df_train=actual, per_timestamp_errors=True)
+        np.testing.assert_allclose(
+            prediction.per_timestamp.loc['weighted_smape'], [50, 0, 100]
+        )
+
 
 class TestConstraint(unittest.TestCase):
     def test_constraints(self):
