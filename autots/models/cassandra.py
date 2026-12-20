@@ -719,6 +719,7 @@ class Cassandra(ModelObject):
             self.x_array = {}
             self.keep_cols_idx = {}
             self.col_groupings = {}
+            self.per_series_holiday_columns = {}
             trend_residuals = []
             for col in self.df.columns:
                 c_x = x_array.copy()
@@ -727,17 +728,9 @@ class Cassandra(ModelObject):
                     isinstance(self.holiday_countries, dict)
                     and self.holiday_countries_used
                 ):
-                    hc = self.holiday_countries.get(col, None)
-                    if hc is not None:
-                        c_hc = holiday_flag(
-                            self.df.index,
-                            country=hc,
-                            encode_holiday_type=True,
-                        ).rename(columns=lambda x: "holiday_" + str(x))
-                    else:
-                        c_hc = pd.DataFrame(
-                            0, index=self.df.index, columns=["holiday_0"]
-                        )
+                    c_hc = self._per_series_holiday_features(
+                        self.df.index, col, fitting=True
+                    )
                     c_x = pd.concat([c_x, c_hc], axis=1)
                 # implement regressors per series
                 if isinstance(regressor_per_series, dict) and self.regressors_used:
@@ -1304,6 +1297,36 @@ class Cassandra(ModelObject):
             )
         return x_array
 
+    def _per_series_holiday_features(self, dates, col, fitting):
+        """Holiday flags for one series under dict holiday_countries.
+
+        These are added after the shared zero-variance filter, so they get their own:
+        a holiday that never occurs in training has no learnable effect, and the fixed
+        holiday vocabulary yields many such all-zero columns. Predict reuses the columns
+        kept at fit.
+        """
+        hc = self.holiday_countries.get(col, None)
+        if hc is not None:
+            c_hc = holiday_flag(dates, country=hc, encode_holiday_type=True).rename(
+                columns=lambda x: "holiday_" + str(x)
+            )
+        else:
+            c_hc = pd.DataFrame(0.0, index=dates, columns=["holiday_0"])
+        if fitting:
+            varies = np.ptp(c_hc.to_numpy(dtype=float), axis=0) > 0
+            kept = c_hc.columns[varies]
+            if len(kept) == 0:
+                # components stack every series' feature groups, so each series needs
+                # a holiday group; one inert zero column keeps it
+                kept = pd.Index(["holiday_0"])
+            self.per_series_holiday_columns[col] = kept
+            return c_hc.reindex(columns=kept, fill_value=0.0)
+        kept = getattr(self, "per_series_holiday_columns", {}).get(col)
+        if kept is None:
+            # models fitted before this filter existed used every column
+            return c_hc
+        return c_hc.reindex(columns=kept, fill_value=0.0)
+
     def _linear_from_x(
         self, x_array, regressor_per_series, impacts, return_components=False
     ):
@@ -1322,15 +1345,7 @@ class Cassandra(ModelObject):
                     isinstance(self.holiday_countries, dict)
                     and self.holiday_countries_used
                 ):
-                    hc = self.holiday_countries.get(col, None)
-                    if hc is not None:
-                        c_hc = holiday_flag(
-                            dates,
-                            country=hc,
-                            encode_holiday_type=True,
-                        ).rename(columns=lambda x: "holiday_" + str(x))
-                    else:
-                        c_hc = pd.DataFrame(0, index=dates, columns=["holiday_0"])
+                    c_hc = self._per_series_holiday_features(dates, col, fitting=False)
                     c_x = pd.concat([c_x, c_hc], axis=1)
                 # implement regressors per series
                 if isinstance(regressor_per_series, dict) and self.regressors_used:

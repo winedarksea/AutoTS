@@ -4,6 +4,7 @@ import unittest
 import numpy as np
 import pandas as pd
 from autots.models.cassandra import Cassandra
+from autots.tools.holiday import holiday_flag
 
 FORECAST_LENGTH = 14
 ZSCORE_DETECTOR = {
@@ -48,6 +49,34 @@ class CassandraRegressionTest(unittest.TestCase):
         ratio = impacted.forecast / baseline
         np.testing.assert_allclose(ratio["s0"], 1.5, rtol=1e-6)
         np.testing.assert_allclose(ratio["s1"], 1.0, rtol=1e-6)
+
+    def test_per_series_holiday_zero_columns_dropped(self):
+        # the fixed holiday vocabulary gives many never-occurring (all-zero) columns;
+        # per-series holidays skip the shared variance filter, so they need their own
+        df = make_panel(n_rows=400)
+        model = base_model(
+            holiday_countries={"s0": "US", "s1": "GB"},
+            holiday_countries_used=True,
+        ).fit(df)
+        for col in df.columns:
+            holiday_cols = [
+                c for c in model.x_array[col].columns if str(c).startswith("holiday_")
+            ]
+            self.assertEqual(
+                holiday_cols, list(model.per_series_holiday_columns[col])
+            )
+        self.assertGreater(len(model.per_series_holiday_columns["s0"]), 0)
+        # a series without a country keeps one placeholder column for its holiday group
+        self.assertEqual(list(model.per_series_holiday_columns["s2"]), ["holiday_0"])
+        n_us = len(holiday_flag(df.index, country="US", encode_holiday_type=True).columns)
+        self.assertLess(len(model.per_series_holiday_columns["s0"]), n_us)
+        prediction = model.predict(FORECAST_LENGTH)
+        self.assertTrue(np.isfinite(prediction.forecast.to_numpy()).all())
+        for col in df.columns:
+            self.assertEqual(
+                list(model.predict_x_array[col].columns),
+                list(model.x_array[col].columns.drop("intercept")),
+            )
 
     def test_max_colinearity_drops_first_of_pair(self):
         df = make_panel()

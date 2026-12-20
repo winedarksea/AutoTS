@@ -273,6 +273,44 @@ class TestMultivariateRegression(unittest.TestCase):
         self.assertEqual(list(forecast.columns), ["series_1", "series_2"])
         self.assertEqual(forecast.index[0], df.index[-1] + pd.Timedelta(days=1))
 
+    def test_upscale_transformation_rejected(self):
+        """Per-step inversion cannot map one upscaled row to a whole period."""
+        idx = pd.date_range("2020-01-01", periods=50, freq="D")
+        df = pd.DataFrame({"a": np.arange(50.0), "b": np.arange(50.0) * 2}, index=idx)
+        transformation_dict = {
+            "fillna": "ffill",
+            "transformations": {0: "UpscaleDownscaleTransformer"},
+            "transformation_params": {0: {"mode": "upscale", "factor": 1}},
+        }
+        model = MultivariateRegression(
+            forecast_length=4,
+            regression_model={"model": "LinearRegression", "model_params": {}},
+            transformation_dict=transformation_dict,
+            verbose=0,
+        )
+        with self.assertRaisesRegex(ValueError, "upscale"):
+            model.fit(df)
+
+    def test_new_params_never_draw_upscale(self):
+        from unittest import mock
+        from autots.tools.transform import GeneralTransformer
+
+        seen = []
+
+        def capture(method="fast", **kwargs):
+            seen.append(method)
+            return {"fillna": "ffill", "transformations": {}, "transformation_params": {}}
+
+        with mock.patch.object(GeneralTransformer, "get_new_params", side_effect=capture):
+            random.seed(0)
+            for method in ("deep", "fast"):
+                for _ in range(40):
+                    MultivariateRegression().get_new_params(method=method)
+        self.assertTrue(seen)
+        for transformer_list in seen:
+            self.assertIsInstance(transformer_list, dict)
+            self.assertNotIn("UpscaleDownscaleTransformer", transformer_list)
+
     def test_predict_with_bounds(self):
         """Test prediction with probabilistic intervals."""
         idx = pd.date_range("2020-01-01", periods=50, freq="D")

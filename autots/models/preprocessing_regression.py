@@ -86,7 +86,7 @@ class PreprocessingRegression(ModelObject):
         transformation_dict (dict): GeneralTransformer params whose stages become features
         max_history (int): only the most recent rows are used to fit stages and windows
         one_step (bool): recursive 1-step model if True, else one direct model with the step as a feature
-        processed_y (bool): target is the last aligned stage, inverted back after predict
+        processed_y (bool): target is the last stage before any expanding transformer, inverted back after predict
         max_windows (int): cap on training rows (series x origin x step); None for no cap
     """
 
@@ -157,14 +157,17 @@ class PreprocessingRegression(ModelObject):
         return df
 
     def _fit_stages(self, raw):
-        """Fit stages in order until the first unaligned one; returns stage outputs."""
+        """Fit stages in order until the first unaligned one; returns stage outputs.
+
+        Shape alone decides which stages become features: a shape-preserving stage
+        listed in expanding_transformers (RollingMeanTransformer) is still a usable
+        feature. Name only limits the processed_y target, chosen in fit.
+        """
         transformer = self.transformer_object
         stage_outputs = []
         self.aligned_keys = []
         current = raw
         for key in self.chain_keys:
-            if transformer.transformations[key] in self.expanding_names:
-                break
             current = transformer._fit_one(current, key)
             if not stage_is_aligned(current, raw.columns, raw.index):
                 break
@@ -282,11 +285,24 @@ class PreprocessingRegression(ModelObject):
                 f"PreprocessingRegression uses stages {self.aligned_keys} of "
                 f"{self.chain_keys}; later stages change shape and are not used"
             )
-        # with processed_y the target lives in the last aligned stage's space
+        # with processed_y the target lives in the space of the last stage before any
+        # expanding transformer: inverting a forecast back through those is unreliable
+        names = self.transformer_object.transformations
+        n_target_stages = 0
+        for key in self.aligned_keys:
+            if names[key] in self.expanding_names:
+                break
+            n_target_stages += 1
         self.target_stage_key = (
-            self.aligned_keys[-1] if (self.processed_y and self.aligned_keys) else None
+            self.aligned_keys[n_target_stages - 1]
+            if (self.processed_y and n_target_stages > 0)
+            else None
         )
-        target = stage_outputs[-1] if self.target_stage_key is not None else raw
+        target = (
+            stage_outputs[n_target_stages - 1]
+            if self.target_stage_key is not None
+            else raw
+        )
         self.history_df = raw
 
         stage_windows = self._stage_windows(raw, stage_outputs)

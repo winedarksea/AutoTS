@@ -82,6 +82,26 @@ class TestStageAlignment(unittest.TestCase):
         ratio = forecast.mean() / df.tail(14).mean()
         self.assertTrue(((ratio > 0.8) & (ratio < 1.2)).all(), ratio)
 
+    def test_shape_preserving_expanding_stage_stays_a_feature_not_target(self):
+        # RollingMeanTransformer is listed as expanding but keeps the data's shape:
+        # it and later stages are features, while the target stops before it
+        df = seasonal_panel() * 1000
+        model = make_model(
+            chain(
+                "StandardScaler",
+                "RollingMeanTransformer",
+                "DifferencedTransformer",
+                params={1: {"window": 7, "fixed": True}},
+            )
+        ).fit(df)
+        self.assertEqual(model.aligned_keys, [0, 1, 2])
+        self.assertEqual(model.target_stage_key, 0)
+        self.assertEqual(model.X.shape[1], 4 * model.window_size + 1)
+        self.assertLess(np.abs(model.Y).max(), 10)
+        forecast = model.predict(just_point_forecast=True)
+        ratio = forecast.mean() / df.tail(14).mean()
+        self.assertTrue(((ratio > 0.8) & (ratio < 1.2)).all(), ratio)
+
     def test_slice_trims_history_and_inverts_cleanly(self):
         df = seasonal_panel()
         for one_step in (False, True):

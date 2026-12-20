@@ -3136,6 +3136,22 @@ class MultivariateRegression(ModelObject):
                     GeneralTransformer,
                 )  # avoid circular imports
 
+                transformations = self.transformation_dict.get("transformations") or {}
+                transformation_params = (
+                    self.transformation_dict.get("transformation_params") or {}
+                )
+                for key, name in transformations.items():
+                    if name == "UpscaleDownscaleTransformer" and (
+                        (transformation_params.get(key) or {}).get("mode", "upscale")
+                        == "upscale"
+                    ):
+                        # predict forecasts and inverts one transformed row per step,
+                        # but an upscaled row is only a fraction of an original period
+                        raise ValueError(
+                            "MultivariateRegression transformation_dict does not "
+                            "support UpscaleDownscaleTransformer in upscale mode"
+                        )
+
                 self.transformer_object = GeneralTransformer(
                     n_jobs=self.n_jobs,
                     holiday_country=self.holiday_country,
@@ -3802,12 +3818,18 @@ class MultivariateRegression(ModelObject):
         if transform_choice:
             from autots.tools.transform import (
                 GeneralTransformer,
+                transformer_list_to_dict,
             )  # avoid circular imports
 
-            if method == "deep":
-                transformer_list = "scalable"
-            else:
-                transformer_list = "postprocessing"
+            names, probabilities = transformer_list_to_dict(
+                "scalable" if method == "deep" else "postprocessing"
+            )
+            # predict inverts one transformed row per step, which upscaling cannot
+            transformer_list = {
+                name: probability
+                for name, probability in zip(names, probabilities)
+                if name != "UpscaleDownscaleTransformer"
+            }
             transform_choice = GeneralTransformer.get_new_params(
                 transformer_list, transformer_max_depth=1, allow_none=False
             )
