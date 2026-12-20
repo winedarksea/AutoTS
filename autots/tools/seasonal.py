@@ -917,8 +917,68 @@ def fourier_df(DTindex, seasonality, order=10, t=None, history_days=None):
     )
 
 
+def observation_positions(DTindex, reference_index, freq=None):
+    """Position of each date counted in observations of ``reference_index``.
+
+    FFT periods are in observations, and calendar days divided by a median step
+    only match that on evenly spaced data: business days skip weekends and months
+    differ in length, so the phase drifts. Dates between reference dates are
+    interpolated; dates past the end continue on ``freq`` (inferred if None, the
+    median step if that fails), dates before the start on the median step.
+
+    Args:
+        DTindex (pd.DatetimeIndex): dates to place
+        reference_index (pd.DatetimeIndex): training dates, position 0 is the first
+        freq (str or offset, optional): frequency the dates past the end are on
+
+    Returns:
+        np.ndarray of float positions, the same length as DTindex
+    """
+    reference = pd.DatetimeIndex(reference_index).unique().sort_values()
+    origin = reference[0]
+    reference_days = np.asarray((reference - origin) / pd.Timedelta(days=1), dtype=float)
+    target_days = np.asarray(
+        (pd.DatetimeIndex(DTindex) - origin) / pd.Timedelta(days=1), dtype=float
+    )
+    reference_positions = np.arange(len(reference), dtype=float)
+    step_days = float(np.median(np.diff(reference_days))) if len(reference) > 1 else 1.0
+    if not step_days > 0:
+        step_days = 1.0
+    if target_days.size and np.nanmax(target_days) > reference_days[-1]:
+        extension_days = np.array([], dtype=float)
+        if freq is None and len(reference) >= 3:
+            # a median step would count weekends as business-day steps
+            freq = pd.infer_freq(reference)
+        if freq is not None:
+            try:
+                offset = pd.tseries.frequencies.to_offset(freq)
+                extension = pd.date_range(
+                    reference[-1], pd.DatetimeIndex(DTindex).max() + offset, freq=offset
+                )
+                # date_range rolls an off-grid start forward, so filter, not slice
+                extension = extension[extension > reference[-1]]
+                extension_days = np.asarray(
+                    (extension - origin) / pd.Timedelta(days=1), dtype=float
+                )
+            except (ValueError, TypeError):
+                extension_days = np.array([], dtype=float)
+        if extension_days.size == 0:
+            n_extra = int(np.ceil((np.nanmax(target_days) - reference_days[-1]) / step_days))
+            extension_days = reference_days[-1] + step_days * np.arange(1, n_extra + 2)
+        reference_days = np.concatenate([reference_days, extension_days])
+        reference_positions = np.arange(len(reference_days), dtype=float)
+    positions = np.interp(target_days, reference_days, reference_positions)
+    before = target_days < reference_days[0]
+    positions[before] = target_days[before] / step_days
+    after = target_days > reference_days[-1]
+    positions[after] = reference_positions[-1] + (
+        target_days[after] - reference_days[-1]
+    ) / step_days
+    return positions
+
+
 def build_adaptive_fourier_features(
-    DTindex, detected_periods, max_order=12, n_obs=None, step_days=1.0
+    DTindex, detected_periods, max_order=12, n_obs=None, step_days=1.0, t=None
 ):
     """Build Fourier features using FFT-detected dominant periods.
 
@@ -935,7 +995,10 @@ def build_adaptive_fourier_features(
         training length when building features for a forecast index so the
         columns match those used at fit time. Defaults to ``len(DTindex)``.
     step_days : float, optional
-        Days per observation in training, as detected periods are in observations.
+        Days per observation, used only when ``t`` is None. Exact only for evenly
+        spaced dates; prefer ``t`` from ``observation_positions``.
+    t : array-like, optional
+        Position of each date in observations, the unit periods are detected in.
 
     Returns
     -------
@@ -945,8 +1008,11 @@ def build_adaptive_fourier_features(
     if not detected_periods:
         return pd.DataFrame(index=DTindex)
 
-    t = (DTindex - pd.Timestamp(origin_ts)) / pd.Timedelta(days=1)
-    t_arr = np.asarray(t, dtype=float) / step_days
+    if t is not None:
+        t_arr = np.asarray(t, dtype=float)
+    else:
+        t = (DTindex - pd.Timestamp(origin_ts)) / pd.Timedelta(days=1)
+        t_arr = np.asarray(t, dtype=float) / step_days
     seasonal_list = []
     period_labels = []
     if n_obs is None:

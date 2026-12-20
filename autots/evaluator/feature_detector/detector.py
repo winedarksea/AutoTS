@@ -27,7 +27,11 @@ from autots.evaluator.anomaly_detector import HolidayDetector
 from autots.tools.changepoints import ChangepointDetector
 from autots.tools.anomaly_utils import anomaly_new_params
 from autots.tools.plotting import plot_feature_panels, HAS_MATPLOTLIB
-from autots.tools.seasonal import date_part, build_adaptive_fourier_features
+from autots.tools.seasonal import (
+    date_part,
+    build_adaptive_fourier_features,
+    observation_positions,
+)
 from autots.tools.fft import FFT
 from autots.datasets.synthetic import SyntheticDailyGenerator
 
@@ -389,6 +393,7 @@ class TimeSeriesFeatureDetector(
         self.series_types = {}
         self.detected_seasonal_periods = None
         self._adaptive_n_obs = None
+        self._adaptive_reference_index = None
         self._adaptive_step_days = 1.0
         self._seasonal_offset = None
         self._seasonality_changepoints = {}
@@ -681,12 +686,21 @@ class TimeSeriesFeatureDetector(
             detected_periods = getattr(self, 'detected_seasonal_periods', None)
             if detected_periods is not None:
                 # Harmonic count must match fit, so size it by the training length.
+                # Positions continue the training count on the forecast's own freq;
+                # detectors fit before positions were stored fall back to days/step.
+                reference_index = getattr(self, '_adaptive_reference_index', None)
+                adaptive_t = (
+                    observation_positions(future_index, reference_index, freq=freq)
+                    if reference_index is not None
+                    else None
+                )
                 adaptive_features = build_adaptive_fourier_features(
                     future_index,
                     detected_periods,
                     max_order=12,
                     n_obs=getattr(self, '_adaptive_n_obs', None),
                     step_days=getattr(self, '_adaptive_step_days', 1.0),
+                    t=adaptive_t,
                 )
                 if future_reg is not None:
                     future_reg = pd.concat([future_reg, adaptive_features], axis=1)

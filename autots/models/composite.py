@@ -12,6 +12,7 @@ from autots.tools.probabilistic import Point_to_Probability
 from autots.tools.percentile import nan_quantile, trimmed_mean
 from autots.tools.transform import (
     GeneralTransformer,
+    upscale_downscale_forecast_lengths,
     RandomTransform,
 )
 from autots.models.model_list import scalable
@@ -183,13 +184,26 @@ class PreprocessingExperts(ModelObject):
             if trans_name not in ['Slice']:
                 new_df = self.transformer_object._fit_one(new_df, trans_key)
             self.model[index] = ModelPrediction(
-                forecast_length=self.forecast_length,
+                forecast_length=self._stage_forecast_length(
+                    trans_key, self.forecast_length
+                ),
                 frequency=self.frequency,
                 **copy.deepcopy(self.model_params),
             ).fit(new_df, future_regressor=future_regressor)
 
         self.fit_runtime = datetime.datetime.now() - self.startTime
         return self
+
+    def _stage_forecast_length(self, trans_key, forecast_length):
+        """Steps the stage model forecasts in its own transformed space: upscale and
+        downscale layers up to and including trans_key rescale the horizon."""
+        keys = self._ordered_trans_keys[: self._ordered_trans_keys.index(trans_key) + 1]
+        transformations = self.transformer_object.transformations
+        return upscale_downscale_forecast_lengths(
+            {key: transformations[key] for key in keys},
+            self.transformer_object.transformation_params,
+            forecast_length,
+        )[1]
 
     def fit_data(self, df, future_regressor=None):
         df = self.basic_profile(df)
@@ -230,9 +244,11 @@ class PreprocessingExperts(ModelObject):
         )
         self.saved[0] = rfPred.forecast.copy()
         df_list.append(rfPred.forecast)
+        self.transformer_object.set_inverse_forecast_length(forecast_length)
         for model_idx, trans_key in enumerate(self._ordered_trans_keys, start=1):
             rfPred = self.model[model_idx].predict(
-                forecast_length, future_regressor=future_regressor
+                self._stage_forecast_length(trans_key, forecast_length),
+                future_regressor=future_regressor,
             )
             self.saved[model_idx] = rfPred.forecast.copy()
             rfPred = self.transformer_object.inverse_transform(

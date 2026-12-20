@@ -18,6 +18,7 @@ from autots.tools.transform import (
     MeanPercentSplitter,
     LevelShiftMagic,
     ReplaceConstant,
+    upscale_downscale_forecast_lengths,
 )
 from autots.models.base import PredictionObject
 
@@ -812,8 +813,9 @@ class TestTransforms(unittest.TestCase):
         downscale_forecast_inverse = downscale_transformer.inverse_transform(
             forecast_values
         )
-        # Should have 5 * block_size = 5 * 3 = 15 high-frequency rows after upsampling
-        expected_rows = len(forecast_values) * downscale_transformer.block_size
+        # 5 block means sit at block centres, so the last centre is 1 period short of
+        # 5 * block_size = 15; nothing is extrapolated past it
+        expected_rows = len(forecast_values) * downscale_transformer.block_size - 1
         self.assertEqual(downscale_forecast_inverse.shape[0], expected_rows)
         # First timestamp should be one original delta after last training timestamp
         self.assertEqual(
@@ -827,6 +829,67 @@ class TestTransforms(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             UpscaleDownscaleTransformer(factor=0)
+
+    def test_upscale_downscale_forecast_keeps_time_scale(self):
+        """A perfect linear forecast in the transformed space must invert to the true
+        daily continuation. The inner model labels rows at the original frequency, so
+        mapping by dates compressed upscaled forecasts 4x, stretched downscaled ones,
+        and flattened chained upscales (every layer truncated to the final length).
+        Block means must sit at block centres, not the block end they are labelled with."""
+        horizon = 5
+        index = pd.date_range("2024-01-01", periods=120, freq="D")
+        df = pd.DataFrame({"a": np.arange(120.0), "b": 2 * np.arange(120.0)}, index=index)
+        expected = pd.DataFrame(
+            {"a": np.arange(120.0, 125.0), "b": 2 * np.arange(120.0, 125.0)},
+            index=pd.date_range("2024-04-30", periods=horizon, freq="D"),
+        )
+        up = lambda f: {"mode": "upscale", "factor": f, "fill_method": "linear"}
+        down = lambda f: {
+            "mode": "downscale",
+            "factor": f,
+            "down_method": "decimate",
+            "fill_method": "linear",
+        }
+        chains = {
+            "upscale": [up(3)],
+            "chained upscale": [up(3), up(1)],
+            "downscale": [down(3)],
+            "downscale uneven blocks": [down(2)],
+            "mean downscale, odd block": [dict(down(2), down_method="mean")],
+            "mean downscale, even block": [dict(down(3), down_method="mean")],
+            "upscale then downscale": [up(1), down(2)],
+        }
+        for name, chain in chains.items():
+            with self.subTest(chain=name):
+                transformations = {
+                    str(i): "UpscaleDownscaleTransformer" for i in range(len(chain))
+                }
+                params = {str(i): p for i, p in enumerate(chain)}
+                transformer = GeneralTransformer(
+                    fillna="ffill",
+                    transformations=transformations,
+                    transformation_params=params,
+                    forecast_length=horizon,
+                )
+                transformed = transformer.fit_transform(df)
+                _, model_length = upscale_downscale_forecast_lengths(
+                    transformations, params, horizon
+                )
+                step = transformed.iloc[-1] - transformed.iloc[-2]
+                steps_ahead = np.arange(1, model_length + 1)[:, None]
+                # dated like a real inner model: one original period per row
+                forecast = pd.DataFrame(
+                    transformed.iloc[-1].to_numpy() + steps_ahead * step.to_numpy(),
+                    index=pd.date_range(
+                        index[-1], periods=model_length + 1, freq="D"
+                    )[1:],
+                    columns=df.columns,
+                )
+                transformer.set_inverse_forecast_length(horizon)
+                result = transformer.inverse_transform(forecast)
+                pd.testing.assert_frame_equal(
+                    result, expected, check_freq=False, check_exact=False
+                )
 
     def test_upscale_downscale_forecast_index_keeps_calendar_frequency(self):
         """Yearly/monthly forecasts must stay on period starts; a median Timedelta step

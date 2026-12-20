@@ -66,6 +66,41 @@ class TestPreprocessingExperts(unittest.TestCase):
             atol=1e-6,
         )
 
+    def test_upscale_downscale_stages_forecast_their_own_length(self):
+        """Each stage forecasts in its prefix's transformed space, so after an upscale
+        it needs factor+1 times the steps; asking every stage for H returned short
+        stages once the inverse mapped rows by position (ragged result_windows)."""
+        df = _build_training_frame()
+        transformation_dict = {
+            "fillna": "ffill",
+            "transformations": {
+                0: "UpscaleDownscaleTransformer",
+                1: "UpscaleDownscaleTransformer",
+            },
+            "transformation_params": {
+                0: {"mode": "upscale", "factor": 1, "fill_method": "linear"},
+                1: {"mode": "downscale", "factor": 2, "down_method": "decimate"},
+            },
+        }
+        model = PreprocessingExperts(
+            forecast_length=7,
+            transformation_dict=transformation_dict,
+            model_params=_base_model_params(),
+            point_method="mean",
+        ).fit(df)
+        for forecast_length in (7, 4):
+            with self.subTest(forecast_length=forecast_length):
+                prediction = model.predict(forecast_length=forecast_length)
+                self.assertEqual(model.result_windows.shape[:2], (3, forecast_length))
+                self.assertEqual(
+                    prediction.forecast.shape, (forecast_length, df.shape[1])
+                )
+                # last value naive stays at the last observation through every stage
+                np.testing.assert_allclose(
+                    model.result_windows,
+                    np.broadcast_to(df.iloc[-1].to_numpy(), model.result_windows.shape),
+                )
+
     def test_requires_transformation_dict(self):
         df = _build_training_frame(rows=40, cols=2)
         model = PreprocessingExperts(

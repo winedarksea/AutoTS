@@ -12,7 +12,12 @@ import datetime
 import json
 from hashlib import md5
 from autots.tools.cpu_count import set_n_jobs
-from autots.tools.transform import RandomTransform, GeneralTransformer, shared_trans
+from autots.tools.transform import (
+    RandomTransform,
+    GeneralTransformer,
+    shared_trans,
+    upscale_downscale_forecast_lengths,
+)
 from autots.models.base import PredictionObject, ModelObject
 from autots.evaluator.metrics import default_scaler, array_last_val
 from autots.models.ensemble import (
@@ -71,8 +76,8 @@ from autots.models.sklearn import (
     WindowRegression,
     MultivariateRegression,
     DatepartRegression,
-    PreprocessingRegression,
 )
+from autots.models.preprocessing_regression import PreprocessingRegression
 from autots.models.composite import PreprocessingExperts
 from autots.models.deepssm import MambaSSM, pMLP
 from autots.models.tva_model import TVAModel
@@ -820,7 +825,6 @@ class ModelPrediction(ModelObject):
         self.current_model_file = current_model_file
         self.model_count = model_count
         self.force_gc = force_gc
-        self.fore_len_increase = False
         # handle still in JSON form
         if isinstance(transformation_dict, str):
             if transformation_dict == "":
@@ -849,21 +853,12 @@ class ModelPrediction(ModelObject):
             }
         else:
             use_trans_params = self.transformation_dict
-        # this extends the length for the upscaled forecasts as necessary
-        transformations = self.transformation_dict.get("transformations", {})
-        transformers_used = list(transformations.values())
-        self.forecast_length_needed = self.forecast_length
-        if "UpscaleDownscaleTransformer" in transformers_used:
-            params = self.transformation_dict.get("transformation_params", {})
-            for x, y in transformations.items():
-                if y == "UpscaleDownscaleTransformer":
-                    if params[x].get("mode") == "upscale":
-                        block_size = params[x]["factor"] + 1
-                        # repeated upscaling compounds
-                        self.fore_len_increase = (
-                            self.fore_len_increase or 1
-                        ) * block_size
-                        self.forecast_length_needed *= block_size
+        # upscaling/downscaling changes how many steps the model itself must forecast
+        self.forecast_length_needed = upscale_downscale_forecast_lengths(
+            use_trans_params.get("transformations"),
+            use_trans_params.get("transformation_params"),
+            self.forecast_length,
+        )[1]
         self.transformer_object = GeneralTransformer(
             **use_trans_params,
             n_jobs=self.n_jobs,
@@ -937,8 +932,12 @@ class ModelPrediction(ModelObject):
         )
         if forecast_length is None:
             forecast_length = self.forecast_length_needed
-        elif self.fore_len_increase:
-            forecast_length *= self.fore_len_increase
+        else:
+            forecast_length = upscale_downscale_forecast_lengths(
+                self.transformer_object.transformations,
+                self.transformer_object.transformation_params,
+                forecast_length,
+            )[1]
         if not self._fit_complete:
             raise ValueError("Model not yet fit.")
         df_forecast = self.model.predict(

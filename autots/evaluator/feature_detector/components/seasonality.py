@@ -9,6 +9,7 @@ from autots.tools.transform import DatepartRegressionTransformer
 from autots.tools.seasonal import (
     date_part,
     build_adaptive_fourier_features,
+    observation_positions,
     fourier_series,
 )
 from autots.tools.fft import FFT
@@ -66,19 +67,48 @@ class SeasonalityMixin:
         )
 
     @staticmethod
-    def _refine_single_period(values, detected_period, step_days):
-        """Refine a lone FFT period, or drop it if 'common_fourier' already has it.
+    def _common_fourier_periods(index):
+        """Periods, in observations, that 'common_fourier' already fits at full order.
 
-        Duplicating its terms only adds variance.
+        Mirrors the frequency branches of ``date_part(method='common_fourier')``.
+        Monthly and slower data get none: its 3-harmonic yearly term is too coarse
+        to stand in for a strong detected yearly cycle.
         """
-        period, strength = detected_period
-        period = FFT.refine_period(values, period)
-        generic_days = (7, 365.25) if step_days >= 0.75 else (1, 7, 365.25)
-        for generic_period in np.array(generic_days) / step_days:
-            # a quarter of FFT resolution, in frequency as that is what is uniform
-            if abs(1 / period - 1 / generic_period) < 0.25 / len(values):
+        if len(index) < 2:
+            return np.array([])
+        span_days = (index.max() - index.min()) / pd.Timedelta(days=1)
+        seasonal_ratio = (int(span_days) + 1) / len(index)
+        if seasonal_ratio < 0.75:
+            generic_days = (1, 7, 365.25)
+        elif seasonal_ratio < 3.5:
+            generic_days = (7, 365.25)
+        elif seasonal_ratio < 12:
+            generic_days = (28, 365.25)
+        else:
+            return np.array([])
+        # mean, not median, step: business days are 5 per 7 calendar days
+        observations_per_day = (len(index) - 1) / max(span_days, 1e-12)
+        return np.array(generic_days) * observations_per_day
+
+    @staticmethod
+    def _refine_detected_periods(values, detected, generic_periods):
+        """Refine every FFT period past bin resolution and drop duplicates.
+
+        Peaks that refine onto one period, or (when alone) onto a period
+        'common_fourier' already covers, only add variance.
+        """
+        # a quarter of FFT resolution, in frequency as that is what is uniform
+        tolerance = 0.25 / len(values)
+        refined = []
+        for period, strength in detected:
+            period = FFT.refine_period(values, period)
+            if all(abs(1 / period - 1 / kept) >= tolerance for kept, _ in refined):
+                refined.append((period, strength))
+        if len(refined) == 1:
+            frequency = 1 / refined[0][0]
+            if np.any(np.abs(frequency - 1 / generic_periods) < tolerance):
                 return []
-        return [(period, strength)]
+        return refined
 
     def _fit_final_seasonality(
         self, df, holiday_regressors=None, level_shift_dates=None
@@ -125,6 +155,7 @@ class SeasonalityMixin:
         # regressors with period-specific Fourier features.
         self.detected_seasonal_periods = None
         self._adaptive_n_obs = None
+        self._adaptive_reference_index = None
         self._adaptive_step_days = float(
             df.index.to_series().diff().median() / pd.Timedelta(days=1)
         )
@@ -132,30 +163,38 @@ class SeasonalityMixin:
         if seasonality_params.get('datepart_method') == 'adaptive_fourier':
             try:
                 fft_model = FFT(n_harm=None, detrend='linear')
-                fft_input = df_detrended.dropna(how='all').to_numpy(dtype=float)
-                nan_mask = np.isfinite(fft_input).all(axis=1)
-                if nan_mask.sum() >= 14:
-                    fft_model.fit(fft_input[nan_mask])
+                # Interpolate rather than drop gap rows: dropping them shortens the
+                # series, so periods would no longer be in observations of df.index.
+                observed_columns = df_detrended.notna().any(axis=0)
+                fft_frame = df_detrended.loc[:, observed_columns].interpolate(
+                    method='linear', limit_direction='both', axis=0
+                )
+                fft_input = fft_frame.to_numpy(dtype=float)
+                n_observed_rows = int(df_detrended.notna().any(axis=1).sum())
+                if n_observed_rows >= 14 and np.isfinite(fft_input).all():
+                    fft_model.fit(fft_input)
                     detected = fft_model.detect_dominant_periods(
                         min_period=3, max_periods=5, power_threshold=0.1
                     )
-                    if len(detected) == 1:
-                        detected = self._refine_single_period(
-                            fft_input[nan_mask], detected[0], self._adaptive_step_days
-                        )
+                    detected = self._refine_detected_periods(
+                        fft_input, detected, self._common_fourier_periods(df.index)
+                    )
                 else:
                     detected = []
 
                 if detected:
-                    self.detected_seasonal_periods = detected
-                    self._adaptive_n_obs = len(df.index)
                     adaptive_features = build_adaptive_fourier_features(
                         df.index,
                         detected,
                         max_order=12,
-                        n_obs=self._adaptive_n_obs,
-                        step_days=self._adaptive_step_days,
+                        n_obs=len(df.index),
+                        t=observation_positions(df.index, df.index),
                     )
+                    # set only once the build succeeded, so the except below
+                    # never leaves forecast-time state for features not used
+                    self.detected_seasonal_periods = detected
+                    self._adaptive_n_obs = len(df.index)
+                    self._adaptive_reference_index = df.index
                     if regressor is not None:
                         regressor = pd.concat([regressor, adaptive_features], axis=1)
                     else:

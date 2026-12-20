@@ -1,5 +1,8 @@
 """Manage holiday features."""
 
+import warnings
+from functools import lru_cache
+
 import numpy as np
 import pandas as pd
 from autots.tools.shaping import infer_frequency
@@ -87,6 +90,30 @@ def holiday_flag(
         return return_df
 
 
+# Fixed span for the holiday-name space
+HOLIDAY_VOCABULARY_YEARS = range(1990, 2051)
+
+
+@lru_cache(maxsize=64)
+def _cached_holiday_name_vocabulary(country: str, holidays_subdiv):
+    import holidays
+
+    with warnings.catch_warnings():
+        # some countries warn that part of the span is unsupported
+        warnings.simplefilter("ignore")
+        names = holidays.country_holidays(
+            country, years=HOLIDAY_VOCABULARY_YEARS, subdiv=holidays_subdiv
+        ).values()
+    return tuple(sorted({part for name in names for part in str(name).split("; ")}))
+
+
+def _holiday_name_vocabulary(country: str, holidays_subdiv=None):
+    """Sorted holiday names for a country, independent of any requested dates."""
+    if isinstance(holidays_subdiv, list):
+        holidays_subdiv = tuple(holidays_subdiv)  # hashable for the cache
+    return list(_cached_holiday_name_vocabulary(country, holidays_subdiv))
+
+
 def query_holidays(
     DTindex, country: str, encode_holiday_type: bool = False, holidays_subdiv=None
 ):
@@ -102,6 +129,7 @@ def query_holidays(
     # need the extra years to make sure it captures less common holidays
     # mostly it is the (Observed) holiday flags showing up that cause issues
     years = list(range(DTindex[0].year - 2, DTindex[-1].year + 4))
+    country_recognized = True
     try:
         country_holidays_base = holidays.country_holidays(
             country, years=years, subdiv=holidays_subdiv
@@ -111,12 +139,24 @@ def query_holidays(
             f'country {country} not recognized. Filter holiday_countries by holidays.utils.list_supported_countries() to remove this warning'
         )
         country_holidays_base = {}
+        country_recognized = False
     if encode_holiday_type:
-        # sorting to hopefully get consistent encoding across runs (requires long period...)
-        if not country_holidays_base:
+        # Columns must not depend on DTindex
+        vocabulary = (
+            _holiday_name_vocabulary(country, holidays_subdiv)
+            if country_recognized
+            else []
+        )
+        if not vocabulary:
             country_holidays = pd.Series('HolidayFlag', index=DTindex)
+            holi_days = pd.get_dummies(country_holidays, dtype=float)
+        elif not country_holidays_base:
+            holi_days = pd.DataFrame(0.0, index=DTindex, columns=vocabulary)
         else:
             country_holidays = pd.Series(country_holidays_base).sort_values()
+            # dates shared by two holidays come joined by "; "
+            holi_days = country_holidays.str.get_dummies(sep="; ").astype(float)
+            holi_days = holi_days.reindex(columns=vocabulary, fill_value=0.0)
         """
         from sklearn.preprocessing import OrdinalEncoder
         encoder = OrdinalEncoder(handle_unknown="use_encoded_value", unknown_value=999)
@@ -128,7 +168,6 @@ def query_holidays(
         holi_days = holi_days + 1
         holi_days.index = country_holidays.index
         """
-        holi_days = pd.get_dummies(country_holidays, dtype=float)
     else:
         country_holidays = country_holidays_base.keys()
         if not country_holidays:

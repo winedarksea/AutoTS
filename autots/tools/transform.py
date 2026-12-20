@@ -7455,19 +7455,20 @@ class UpscaleDownscaleTransformer(EmptyTransformer):
                 raise ValueError("Invalid down_method. Must be 'decimate' or 'mean'.")
 
             self.transformed_index = df_down.index
+            # anchors forecast interpolation at the last observation
+            self.last_transformed_row = df_down.iloc[-1]
             return df_down
 
     def inverse_transform(self, df, trans_method="forecast"):
         """
         Inverse transform the data back to the original frequency.
 
-        For 'upscale' mode, if the incoming DataFrame df contains the training timestamps
-        (self.original_index) they are used; but if df represents future forecasts (with a
-        high-resolution index that does not intersect self.original_index), a new index is
-        generated starting from an anchor based on the training data.
-
-        For 'downscale' mode, the low-resolution forecast data is reindexed to the new index
-        and then missing values are filled.
+        In-sample data (ending within the training range) is mapped back onto the
+        training index. Forecasts are mapped by row position: an upscaled forecast keeps
+        every block_size-th row; a downscaled forecast places each row block_size periods
+        apart (decimated rows at block ends, block means at block centres) and
+        interpolates (fill_method) between them, starting from the last transformed
+        training row. Output is truncated to forecast_length when set.
 
         Args:
             df (pandas.DataFrame): Transformed DataFrame.
@@ -7478,59 +7479,85 @@ class UpscaleDownscaleTransformer(EmptyTransformer):
         if not hasattr(self, 'transformed_index'):
             raise RuntimeError("Transformer has not been fitted/transformed properly.")
 
-        # Check if the training original timestamps are present in the input index.
-        # (This is typically true for in-sample data but not for forecasts.)
-        try:
-            if df.index.max() > self.original_index[-1]:
-                # Forecast scenario: generate a new index at the original frequency.
-                # Start one original delta after the last training timestamp.
-                new_start = self.original_index[-1] + self.orig_delta
-                if self.forecast_length is not None:
-                    periods = self.forecast_length
-                else:
-                    if self.mode == 'upscale':
-                        periods = int(np.ceil(len(df) / self.block_size))
-                    else:
-                        # In downscale mode, df is at reduced frequency, so we need
-                        # len(df) * block_size periods at original frequency
-                        periods = len(df) * self.block_size
-                    periods = max(periods, 1)
-                calendar_freq = getattr(self, "orig_freq", None)
-                if calendar_freq is not None:
-                    new_index = pd.date_range(
-                        start=self.original_index[-1], periods=periods + 1, freq=calendar_freq
-                    )[1:]
-                else:
-                    new_index = pd.date_range(
-                        start=new_start, periods=periods, freq=self.orig_delta
-                    )
-            else:
-                trans_method = "original"
-                new_index = self.original_index
-        except Exception as e:
-            raise RuntimeError(f"Failed to generate target index: {e}")
+        is_forecast = df.index.max() > self.original_index[-1]
+        if not is_forecast:
+            if self.mode == 'upscale':
+                return df.reindex(self.original_index, method='nearest')
+            df_up = df.reindex(self.original_index)
+            return self._safe_fill_na(df_up, method=self.fill_method)
 
+        # Forecast rows are mapped by position, not by their dates: the inner model is
+        # given the original frequency, so its labels claim one original period per row
+        # when each row really spans 1/block_size (upscale) or block_size (downscale) periods.
         if self.mode == 'upscale':
-            # For upscale mode, sample the high-resolution data to the new original frequency.
-            # We use nearest neighbor selection.
-            try:
-                df_inv = df.reindex(new_index, method='nearest')
-                if self.forecast_length is not None and trans_method != "original":
-                    df_inv = df_inv.iloc[: self.forecast_length]
-                return df_inv
-            except Exception as e:
-                raise RuntimeError(f"Failed to inverse transform upscaled data: {e}")
+            # fine step k lies k/block_size periods ahead (the upscaled index ends on the
+            # last observation), so every block_size-th row lands on an original period
+            values = df.iloc[self.block_size - 1 :: self.block_size].to_numpy()
+            dates = self._future_dates(values.shape[0])
+        else:
+            # coarse step j covers periods (j-1)*block_size+1 .. j*block_size after the
+            # last observation; decimated rows sit at its end, block means at its centre
+            # (training labels both at the block end, so the last row is offset the same)
+            centre_shift = (
+                (self.block_size - 1) / 2 if self.down_method == 'mean' else 0
+            )
+            # a half-period grid only when centres fall between periods
+            grid_per_period = 1 if float(centre_shift).is_integer() else 2
+            shift = int(centre_shift * grid_per_period)
+            stride = self.block_size * grid_per_period
+            n_coarse = df.shape[0]
+            n_grid = n_coarse * stride + 1
+            # grid row 0 is the last training row, row j*stride is coarse step j
+            grid = np.full((n_grid, df.shape[1]), np.nan)
+            grid[stride::stride] = df.to_numpy()
+            last_row = getattr(self, "last_transformed_row", None)
+            if last_row is not None:
+                grid[0] = last_row.reindex(df.columns).to_numpy()
+            df_grid = pd.DataFrame(
+                grid,
+                index=self._grid_dates(n_grid, shift, grid_per_period),
+                columns=df.columns,
+            )
+            filled = self._safe_fill_na(df_grid, method=self.fill_method).to_numpy()
+            # original period k sits at grid row k*grid_per_period + shift
+            n_periods = (n_grid - 1 - shift) // grid_per_period
+            first_row = shift + grid_per_period
+            values = filled[
+                first_row : first_row + grid_per_period * n_periods : grid_per_period
+            ]
+            dates = self._future_dates(values.shape[0])
+        if self.forecast_length is not None:
+            values = values[: self.forecast_length]
+        return pd.DataFrame(
+            values, index=dates[: values.shape[0]], columns=df.columns
+        )
 
-        elif self.mode == 'downscale':
-            # For downscale mode, upsample the low-resolution data to the new index and fill gaps.
-            try:
-                df_up = df.reindex(new_index)
-                df_up_filled = self._safe_fill_na(df_up, method=self.fill_method)
-                if self.forecast_length is not None and trans_method != "original":
-                    df_up_filled = df_up_filled.head(self.forecast_length)
-                return df_up_filled
-            except Exception as e:
-                raise RuntimeError(f"Failed to inverse transform downscaled data: {e}")
+    def _grid_dates(self, n_grid, shift, grid_per_period):
+        """Dates for the downscale interpolation grid, whose row `shift` is the last
+        observation; real dates help date-aware fill methods (seasonal_linear)."""
+        last = self.original_index[-1]
+        calendar_freq = getattr(self, "orig_freq", None)
+        if grid_per_period == 1 and calendar_freq is not None:
+            before = pd.date_range(end=last, periods=shift + 1, freq=calendar_freq)
+            after = pd.date_range(start=last, periods=n_grid - shift, freq=calendar_freq)
+            return before.append(after[1:])
+        step = self.orig_delta / grid_per_period
+        return last + (np.arange(n_grid) - shift) * step
+
+    def _future_dates(self, periods):
+        """Original-frequency dates following the training data; calendar offsets when
+        inferable, since a fixed Timedelta (365 days, 31 days) drifts off period starts."""
+        periods = max(int(periods), 1)
+        calendar_freq = getattr(self, "orig_freq", None)
+        if calendar_freq is not None:
+            return pd.date_range(
+                start=self.original_index[-1], periods=periods + 1, freq=calendar_freq
+            )[1:]
+        return pd.date_range(
+            start=self.original_index[-1] + self.orig_delta,
+            periods=periods,
+            freq=self.orig_delta,
+        )
 
     def _create_upscaled_index(self, original_index, new_delta):
         """
@@ -7615,6 +7642,40 @@ class UpscaleDownscaleTransformer(EmptyTransformer):
             ),
         }
         return params
+
+
+def upscale_downscale_forecast_lengths(
+    transformations, transformation_params, forecast_length
+):
+    """Forecast length each transformer's inverse returns, and what the model must forecast.
+
+    Upscale layers multiply the steps beneath them by factor + 1 and downscale layers
+    divide (rounding up), so in a chain each layer has its own length.
+
+    Returns:
+        (dict of transformation key -> length that layer's inverse returns,
+         int forecast length the inner model must produce)
+    """
+    transformation_params = transformation_params or {}
+    layer_lengths = {}
+    current_length = int(forecast_length)
+    # same order GeneralTransformer fits in; inverses run in reverse
+    for key in sorted((transformations or {}).keys()):
+        layer_lengths[key] = current_length
+        if transformations[key] == "UpscaleDownscaleTransformer":
+            params = transformation_params.get(key) or {}
+            block_size = int(params.get("factor", 3)) + 1
+            if params.get("mode", "upscale") == "upscale":
+                current_length = current_length * block_size
+            elif params.get("down_method", "decimate") == "mean":
+                # block means sit at block centres, (block_size - 1) / 2 periods before
+                # the block end, so the last steps need one more block to interpolate to
+                current_length = -(
+                    -(2 * current_length + block_size - 1) // (2 * block_size)
+                )
+            else:
+                current_length = -(-current_length // block_size)
+    return layer_lengths, current_length
 
 
 class ReconciliationTransformer(EmptyTransformer):
@@ -8598,9 +8659,12 @@ class GeneralTransformer(object):
         Only for transformers whose inverse output length depends on it. The others,
         and self.forecast_length, use it as a fit parameter and so are left alone.
         """
-        for transformer in self.transformers.values():
+        layer_lengths, _ = upscale_downscale_forecast_lengths(
+            self.transformations, self.transformation_params, forecast_length
+        )
+        for key, transformer in self.transformers.items():
             if isinstance(transformer, UpscaleDownscaleTransformer):
-                transformer.forecast_length = forecast_length
+                transformer.forecast_length = layer_lengths[key]
 
     def _first_fit(self, df):
         # fill NaN
@@ -8612,6 +8676,12 @@ class GeneralTransformer(object):
 
     def _fit_one(self, df, i):
         transformation = self.transformations[i]
+        forecast_length = self.forecast_length
+        if transformation == "UpscaleDownscaleTransformer" and forecast_length:
+            # a layer inside another upscale/downscale returns a rescaled length
+            forecast_length = upscale_downscale_forecast_lengths(
+                self.transformations, self.transformation_params, forecast_length
+            )[0][i]
         self.transformers[i] = self.retrieve_transformer(
             transformation=transformation,
             df=df,
@@ -8619,7 +8689,7 @@ class GeneralTransformer(object):
             random_seed=self.random_seed,
             n_jobs=self.n_jobs,
             holiday_country=self.holiday_country,
-            forecast_length=self.forecast_length,
+            forecast_length=forecast_length,
         )
         df = self.transformers[i].fit_transform(df)
         # convert to DataFrame only if it isn't already
