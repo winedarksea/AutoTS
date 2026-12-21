@@ -2,6 +2,7 @@
 
 import unittest
 import warnings
+from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
@@ -9,6 +10,7 @@ import pandas as pd
 from autots.models.basics import (
     BallTreeMultivariateMotif,
     MetricMotif,
+    Motif,
     inverse_distance_weights,
     looped_motif,
 )
@@ -158,6 +160,36 @@ class TestMotifEdgeCases(unittest.TestCase):
         )
 
         np.testing.assert_allclose(actual, expected)
+
+    def test_multivariate_motif_reuses_sampled_candidate_windows(self):
+        values = np.arange(120, dtype=float).reshape(24, 5)
+        frame = pd.DataFrame(
+            values, index=pd.date_range("2000-01-01", periods=len(values), freq="D")
+        )
+        window_size = 3
+        forecast_length = 4
+        sample_size = 13
+        model = Motif(
+            window=window_size,
+            max_windows=sample_size,
+            k=3,
+            multivariate=True,
+        )
+        windows = np.lib.stride_tricks.sliding_window_view(
+            values, window_size + forecast_length, axis=0
+        ).reshape(-1, window_size + forecast_length)
+        sample = np.random.default_rng(model.random_seed).integers(
+            0, len(windows), size=sample_size
+        )
+
+        with patch("autots.models.basics.looped_motif", wraps=looped_motif) as forecast:
+            model.fit(frame).predict(forecast_length)
+
+        self.assertEqual(forecast.call_count, frame.shape[1])
+        shared_windows = forecast.call_args_list[0].kwargs["Xa"]
+        np.testing.assert_array_equal(shared_windows, windows[sample])
+        for call in forecast.call_args_list:
+            self.assertIs(call.kwargs["Xa"], shared_windows)
 
     def test_looped_motif_kdtree_and_cdist_weighted_predictions_match(self):
         windows_with_futures = np.array(

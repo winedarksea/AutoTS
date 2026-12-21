@@ -1470,6 +1470,16 @@ class Motif(ModelObject):
             if not joblib_present:
                 self.parallel = False
 
+        if self.multivariate:
+            if r_arr is None:
+                shared_windows = x.reshape(-1, x.shape[-1])
+            else:
+                # Gather the sampled rows before flattening the overlapping view,
+                # which would materialize every window for each target series.
+                window_rows, window_series = np.divmod(r_arr, x.shape[1])
+                shared_windows = x[window_rows, window_series]
+                r_arr = None
+
         # joblib multiprocessing to loop through series
         if self.parallel:
             if isinstance(self.n_jobs, (int, float)):
@@ -1478,7 +1488,7 @@ class Motif(ModelObject):
                 n_jobs = self.n_jobs
             df_list = Parallel(n_jobs=(n_jobs))(
                 delayed(looped_motif)(
-                    Xa=x.reshape(-1, x.shape[-1]) if self.multivariate else x[:, i],
+                    Xa=shared_windows if self.multivariate else x[:, i],
                     Xb=self.df.iloc[-self.window :, i].to_numpy().reshape(1, -1),
                     name=self.df.columns[i],
                     r_arr=r_arr,
@@ -1496,7 +1506,7 @@ class Motif(ModelObject):
             for i in range(self.df.shape[1]):
                 df_list.append(
                     looped_motif(
-                        Xa=x.reshape(-1, x.shape[-1]) if self.multivariate else x[:, i],
+                        Xa=shared_windows if self.multivariate else x[:, i],
                         Xb=self.df.iloc[-self.window :, i].to_numpy().reshape(1, -1),
                         name=self.df.columns[i],
                         r_arr=r_arr,
