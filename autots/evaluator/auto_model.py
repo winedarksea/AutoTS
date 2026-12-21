@@ -1280,13 +1280,14 @@ def unpack_ensemble_models(
         keep_ensemble (bool): if False, drop row containing original ensemble
         recursive (bool): if True, unnest ensembles of ensembles...
     """
-    if 'Ensemble' not in template.columns:
-        template['Ensemble'] = 0
-    # handle the fact that recursively, nested Ensembles ensemble flag is set to 0 below
-    template['Ensemble'] = np.where(
-        ((template['Model'] == 'Ensemble') & (template['Ensemble'] < 1)),
-        1,
-        template['Ensemble'],
+    # Templates may be filtered slices of a caller-owned DataFrame.
+    ensemble_flags = template.get('Ensemble', 0)
+    template = template.assign(
+        Ensemble=np.where(
+            (template['Model'] == 'Ensemble') & (ensemble_flags < 1),
+            1,
+            ensemble_flags,
+        )
     )
     # alternatively the below could read from 'Model' == 'Ensemble'
     models_to_iterate = template[template['Ensemble'] != 0]['ModelParameters'].copy()
@@ -1306,20 +1307,12 @@ def unpack_ensemble_models(
                     model_df['Ensemble'] = 0
                 # unpack nested ensembles, if recursive specified
                 if recursive and 'Ensemble' in model_df['Model'].tolist():
-                    model_df = pd.concat(
-                        [
-                            unpack_ensemble_models(
-                                model_df,
-                                recursive=True,
-                                keep_ensemble=keep_ensemble,
-                                template_cols=template_cols,
-                            ),
-                            model_df,
-                        ],
-                        axis=0,
-                        ignore_index=True,
-                        sort=False,
-                    ).reset_index(drop=True)
+                    model_df = unpack_ensemble_models(
+                        model_df,
+                        recursive=True,
+                        keep_ensemble=keep_ensemble,
+                        template_cols=template_cols,
+                    )
                 template = pd.concat(
                     [template, model_df], axis=0, ignore_index=True, sort=False
                 ).reset_index(drop=True)
