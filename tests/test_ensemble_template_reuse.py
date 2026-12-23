@@ -4,13 +4,83 @@ import copy
 import datetime
 import json
 import unittest
+import warnings
 
 import numpy as np
 import pandas as pd
 
-from autots.evaluator.auto_model import create_model_id, model_forecast
+from autots import AutoTS
+from autots.evaluator.auto_model import (
+    create_model_id,
+    model_forecast,
+    unpack_ensemble_models,
+)
 from autots.models.basics import AverageValueNaive, LastValueNaive
 from autots.models.ensemble import HorizontalEnsemble, MosaicEnsemble, n_limited_horz
+
+
+class TestUnpackEnsembleModels(unittest.TestCase):
+    def setUp(self):
+        component = {
+            'Model': 'LastValueNaive',
+            'ModelParameters': '{}',
+            'TransformationParameters': json.dumps(
+                {'fillna': 'SeasonalityMotifImputer'}
+            ),
+        }
+        nested = {
+            'Model': 'Ensemble',
+            'ModelParameters': json.dumps({'models': {'leaf': component}}),
+            'TransformationParameters': '{}',
+        }
+        self.template = pd.DataFrame(
+            [
+                {
+                    'Model': 'Ensemble',
+                    'ModelParameters': json.dumps({'models': {'nested': nested}}),
+                    'TransformationParameters': '{}',
+                    'Ensemble': 0,
+                },
+                {'Model': None, 'Ensemble': 0},
+            ]
+        )
+
+    def test_unpack_filtered_nested_template_preserves_input(self):
+        filtered = self.template.loc[self.template['Model'].notna()]
+        original = filtered.copy()
+        for keep_ensemble, expected_models, expected_flags in (
+            (True, ['Ensemble', 'Ensemble', 'LastValueNaive'], [1, 1, 0]),
+            (False, ['LastValueNaive'], [0]),
+        ):
+            with self.subTest(keep_ensemble=keep_ensemble), warnings.catch_warnings():
+                warnings.filterwarnings(
+                    'error',
+                    category=getattr(pd.errors, 'SettingWithCopyWarning', Warning),
+                )
+                result = unpack_ensemble_models(
+                    filtered, keep_ensemble=keep_ensemble, recursive=True
+                )
+                self.assertEqual(result['Model'].tolist(), expected_models)
+                self.assertEqual(result['Ensemble'].tolist(), expected_flags)
+                pd.testing.assert_frame_equal(filtered, original)
+
+    def test_import_template_unpacks_ensemble_after_dropping_missing_model(self):
+        model = AutoTS(
+            forecast_length=3,
+            model_list=['LastValueNaive'],
+            ensemble=None,
+            verbose=-1,
+        )
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                'error',
+                category=getattr(pd.errors, 'SettingWithCopyWarning', Warning),
+            )
+            model.import_template(
+                self.template, method='only', enforce_model_list=False
+            )
+        self.assertEqual(model.initial_template['Model'].tolist(), ['LastValueNaive'])
+        self.assertEqual(model.initial_template['Ensemble'].tolist(), [0])
 
 
 class TestEnsembleTemplateReuse(unittest.TestCase):
