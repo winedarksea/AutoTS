@@ -1429,6 +1429,10 @@ class PredictionObject(object):
                 custom_metric=custom_metric,
             )
 
+        # check series_weights information
+        if series_weights is None:
+            series_weights = clean_weights(weights=False, series=self.forecast.columns)
+
         if per_timestamp_errors:
             smape_df = abs(self.forecast - actual) / (abs(self.forecast) + abs(actual))
             weight_mean = np.mean(list(series_weights.values()))
@@ -1439,9 +1443,6 @@ class PredictionObject(object):
             per_timestamp = pd.DataFrame({'weighted_smape': smape_cons}).transpose()
             self.per_timestamp = per_timestamp
 
-        # check series_weights information
-        if series_weights is None:
-            series_weights = clean_weights(weights=False, series=self.forecast.columns)
         # make sure the series_weights are passed correctly to metrics
         if len(series_weights) != self.forecast.shape[1]:
             series_weights = {col: series_weights[col] for col in self.forecast.columns}
