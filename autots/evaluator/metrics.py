@@ -13,6 +13,47 @@ import pandas as pd
 # from sklearn.metrics import r2_score
 
 
+def _large_counts(values, limit):
+    return (
+        values.dtype.itemsize == 8
+        and values.size > 0
+        and (int(values.max()) > limit or int(values.min()) < -limit)
+    )
+
+
+def _metric_difference(left, right):
+    """Subtract counts without integer wraparound or rounding away small differences."""
+    if left.dtype.kind in 'iu' and right.dtype.kind in 'iu':
+        # Adjacent large integers can round to the same float. Subtract those
+        # with Python integers first, keeping normal counts on the numeric path.
+        if _large_counts(left, 2**53) or _large_counts(right, 2**53):
+            return np.subtract(left, right, dtype=object).astype(float)
+        return np.subtract(left, right, dtype=float)
+    if left.dtype.kind in 'iu' or right.dtype.kind in 'iu':
+        dtype = np.result_type(left, right, np.float64)
+        return np.subtract(left, right, dtype=dtype)
+    return left - right
+
+
+def _metric_steps(values, last=None):
+    """Time differences, optionally starting at the last training observation."""
+    if values.dtype.kind in 'iu':
+        if last is not None and last.dtype.kind in 'iu':
+            # A difference of two steps can combine four counts. Leave room
+            # for both subtractions, including mixed signed/unsigned inputs.
+            limit = np.iinfo(np.int64).max // 4
+            large = _large_counts(values, limit) or _large_counts(last, limit)
+            series = np.concatenate([last, values], dtype=object if large else np.int64)
+            return np.diff(series, axis=0)
+        steps = _metric_difference(values[1:], values[:-1])
+        if last is None:
+            return steps
+        return np.concatenate([_metric_difference(values[:1], last), steps])
+    if last is not None:
+        values = np.concatenate([last, values])
+    return np.diff(values, axis=0)
+
+
 def _observed_row_count(observed):
     """Per-column count of rows where the actual is observed (not NaN).
 
@@ -447,10 +488,15 @@ def smoothness(arr):
     """A gradient measure of linearity, where 0 is linear and larger values are more volatile."""
     # return np.mean(np.abs(np.diff(arr, n=2, axis=0)), axis=0) # linear smallest, massive jumps biggest
     # return np.abs(np.mean(np.diff(arr, n=2, axis=0), axis=0))  # favors linear and also sine wave types, suspectible to large but self-canceling
-    if arr.shape[0] < 3:
-        return np.log1p(np.mean(np.abs(np.diff(arr, n=1, axis=0)), axis=0).round(12))
-    else:
-        return np.log1p(np.mean(np.abs(np.diff(arr, n=2, axis=0)), axis=0).round(12))
+    return _smoothness_from_steps(np.diff(arr, axis=0))
+
+
+def _smoothness_from_steps(steps):
+    if steps.shape[0] > 1:
+        steps = np.diff(steps, axis=0)
+    if steps.dtype == object:
+        steps = steps.astype(float)
+    return np.log1p(np.mean(np.abs(steps), axis=0).round(12))
 
 
 def wasserstein(F, A):
@@ -589,7 +635,7 @@ def chi_squared_hist_distribution_loss(F, A, bins="auto", plot=False):
 def default_scaler(df_train):
     # need to handle zeroes to prevent div 0 errors.
     # this will tend to make that series irrelevant to the overall evaluation
-    scaler = np.nanmean(np.abs(np.diff(df_train[-100:], axis=0)), axis=0)
+    scaler = np.nanmean(np.abs(_metric_steps(np.asarray(df_train[-100:]))), axis=0)
     fill_val = np.nanmax(scaler)
     fill_val = fill_val if fill_val > 0 else 1
     scaler[scaler == 0] = fill_val
@@ -663,42 +709,71 @@ def full_metric_evaluation(
     df_train = np.asarray(df_train)
 
     # reuse this in several metrics so precalculate
-    full_errors = F - A
+    full_errors = _metric_difference(F, A)
     full_mae_errors = np.abs(full_errors)
     squared_errors = full_errors**2
 
     # np.where(A >= F, quantile * (A - F), (1 - quantile) * (F - A))
     # prediction_interval is central: 0.8 scores upper as q0.9 and lower as q0.1
     tail_probability = (1 - prediction_interval) / 2
-    upper_diff = A - upper_forecast
+    upper_diff = _metric_difference(A, upper_forecast)
     upper_pl = np.where(
-        A >= upper_forecast,
+        upper_diff >= 0,
         (1 - tail_probability) * upper_diff,
         tail_probability * -1 * upper_diff,
     )
-    low_diff = A - lower_forecast
+    low_diff = _metric_difference(A, lower_forecast)
     lower_pl = np.where(
-        A >= lower_forecast,
+        low_diff >= 0,
         tail_probability * low_diff,
         (1 - tail_probability) * -1 * low_diff,
     )
+
     # calculate scaler once
     if scaler is None:
         scaler = default_scaler(df_train)
 
-    if cumsum_A is None:
-        cumsum_A = np.nancumsum(A, axis=0)
-
     log_errors = np.log1p(full_mae_errors)
 
-    # concat most recent history to enable full-size diffs
     if last_of_array is None:
         last_of_array = array_last_val(df_train)
-    lF = np.concatenate([last_of_array, F])
+    else:
+        last_of_array = np.asarray(last_of_array)
+    # Use the same precision on both sides of temporal and cumulative metrics.
+    # Keep original integers for exact differences and preserve callback inputs.
+    actual, forecast = A, F
+    integer_actual = actual.dtype.kind in 'iu'
+    integer_forecast = forecast.dtype.kind in 'iu'
+    if integer_actual or integer_forecast or last_of_array.dtype.kind in 'iu':
+        dtype = np.result_type(actual, forecast, last_of_array, np.float64)
+        A = actual.astype(dtype, copy=False)
+        F = forecast.astype(dtype, copy=False)
+        # Caches computed before promotion can wrap or lose small changes.
+        if integer_actual or (diff_A is not None and np.asarray(diff_A).dtype != dtype):
+            diff_A = None
+        if cumsum_A is not None and np.asarray(cumsum_A).dtype != dtype:
+            cumsum_A = None
+
+    # Use the original counts only when both series are integral. Mixing
+    # exact and rounded training anchors can penalize a perfect forecast.
+    counts = integer_actual and integer_forecast
+    temporal_A, temporal_F = (actual, forecast) if counts else (A, F)
     if diff_A is None:
-        # diff including change from last of training data
-        diff_A = np.diff(np.concatenate([last_of_array, A]), axis=0)
-    diff_F = np.diff(lF, axis=0)
+        diff_A = _metric_steps(temporal_A, last_of_array)
+    diff_F = _metric_steps(temporal_F, last_of_array)
+
+    smoothness_score = _smoothness_from_steps(diff_F)
+    if counts and last_of_array.dtype.kind in 'iu':
+        # Subtract steps before conversion. Independently rounding two large
+        # steps (or their cumulative magnitudes) can hide a one-count error.
+        made = np.mean(np.abs(diff_A - diff_F), axis=0, dtype=float) / scaler
+        delta = np.abs(diff_F) - np.abs(diff_A)
+        dwd = np.mean(np.abs(np.cumsum(delta, axis=0, dtype=float)), axis=0)
+        contour_score = np.mean((diff_A >= 0) == (diff_F > 0), axis=0)
+    else:
+        made = _made(diff_A, diff_F, scaler=scaler)
+        dwd = unsorted_wasserstein(np.abs(diff_F), np.abs(diff_A))
+        contour_score = _precomp_contour(diff_A, diff_F)
 
     # test for NaN, this allows faster calculations if no nan
     nan_flag = np.isnan(np.min(full_errors))
@@ -706,6 +781,20 @@ def full_metric_evaluation(
     # actual is observed where not NaN; means below divide by these rows only
     observed = ~np.isnan(A)
     observed_row_count = _observed_row_count(observed)
+
+    if integer_actual:
+        # Mixed int64/uint64 comparisons can round away a one-count miss.
+        coverage = np.mean((upper_diff <= 0) & (low_diff >= 0), axis=0)
+    else:
+        coverage = containment(lower_forecast, upper_forecast, actual)
+
+    if counts:
+        # Accumulate the differences before large prefixes lose precision.
+        distance = np.mean(np.abs(np.cumsum(full_errors, axis=0)), axis=0)
+    else:
+        if cumsum_A is None:
+            cumsum_A = np.nancumsum(A, axis=0)
+        distance = precomp_wasserstein(F, cumsum_A, observed=observed)
 
     # mean aggregate error, sum across all series, per timestamp then averaged
     if nan_flag:
@@ -733,7 +822,9 @@ def full_metric_evaluation(
     matse_scale[matse_scale == 0] = 1
     matse = mate / matse_scale
 
-    direc_sign = np.sign(F - last_of_array) == np.sign(A - last_of_array)
+    direc_sign = np.sign(_metric_difference(temporal_F, last_of_array)) == np.sign(
+        _metric_difference(temporal_A, last_of_array)
+    )
     weights = np.geomspace(1, 10, full_mae_errors.shape[0])[:, np.newaxis]
     oda_result = np.sum(direc_sign, axis=0) / observed_row_count
     # calculate 'u' shaped weighting for uwmae
@@ -749,15 +840,15 @@ def full_metric_evaluation(
     if custom_metric is not None:
         if _custom_metric_accepts_bounds(custom_metric):
             score = custom_metric(
-                A,
-                F,
+                actual,
+                forecast,
                 df_train,
                 prediction_interval,
                 upper_forecast=upper_forecast,
                 lower_forecast=lower_forecast,
             )
         else:
-            score = custom_metric(A, F, df_train, prediction_interval)
+            score = custom_metric(actual, forecast, df_train, prediction_interval)
     else:
         # when no custom metric function is provided, just output zero
         score = np.zeros_like(mate)
@@ -771,7 +862,7 @@ def full_metric_evaluation(
             'rmse': rmse(squared_errors),
             # directional error
             # 'made': mean_absolute_differential_error(lA, lF, 1, scaler=scaler),
-            'made': _made(diff_A, diff_F, scaler=scaler),
+            'made': made,
             # aggregate error
             'mage': mage,  # Gandalf approved
             'mate': mate,  # the British version, of course
@@ -789,9 +880,9 @@ def full_metric_evaluation(
                 upper_pl + lower_pl,
                 scaler=scaler,
             ),
-            'containment': containment(lower_forecast, upper_forecast, A),
+            'containment': coverage,
             # 'contour': contour(lA, lF),
-            'contour': _precomp_contour(diff_A, diff_F),
+            'contour': contour_score,
             # maximum error point
             'maxe': np.max(full_mae_errors, axis=0, where=observed, initial=0),
             # origin directional accuracy
@@ -813,11 +904,9 @@ def full_metric_evaluation(
             'uwmse': np.sum((full_mae_errors * u_weights) ** 2, axis=0, where=observed)
             / observed_row_count
             / scaler,
-            'smoothness': smoothness(lF),
-            'wasserstein': precomp_wasserstein(F, cumsum_A, observed=observed) / scaler,
-            # diff_A is NaN where A or the prior A is NaN, unsorted_wasserstein masks those rows
-            "dwd": unsorted_wasserstein(np.abs(diff_F), np.abs(diff_A))
-            / scaler,  # differential wasserstein distance, pronounced "DUDE"
+            'smoothness': smoothness_score,
+            'wasserstein': distance / scaler,
+            "dwd": dwd / scaler,  # differential wasserstein distance, pronounced "DUDE"
             "custom": score,
             # 90th percentile of error
             # here for NaN, assuming that NaN to zero only has minor effect on upper quantile
