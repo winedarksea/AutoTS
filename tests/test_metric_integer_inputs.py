@@ -107,6 +107,53 @@ class TestMetricIntegerInputs(unittest.TestCase):
                 self.assertAlmostEqual(result.loc['smoothness', 0], np.log(2))
                 self.assertEqual(result.loc['wasserstein', 0], 2)
 
+    def test_cached_float_steps_with_integer_training_data(self):
+        train = np.array([[1], [2], [3]], dtype=np.uint8)
+        values = np.full((3, 1), 2**30, dtype=np.float32)
+        last = train[-1:]
+        cached = np.diff(np.concatenate([last, values]), axis=0)
+        inputs = (values, values, values, values, train, 0.9)
+        result = full_metric_evaluation(*inputs, last_of_array=last, diff_A=cached)
+
+        self.assertEqual(result.loc['made', 0], 0)
+        self.assertEqual(result.loc['dwd', 0], 0)
+        pd.testing.assert_frame_equal(result, full_metric_evaluation(*inputs))
+
+    def test_mixed_counts_and_floats_use_consistent_precision(self):
+        counts = np.array([[2**30], [1], [2**30]], dtype=np.uint32)
+        values = counts.astype(np.float32)
+        for actual, forecast, train_dtype in (
+            (counts, values, np.float32),
+            (values, counts, np.float32),
+            (values, values.astype(np.float64), np.uint32),
+        ):
+            with self.subTest(actual=actual.dtype, forecast=forecast.dtype):
+                train = np.array([[1], [2], [3]], dtype=train_dtype)
+                result = full_metric_evaluation(
+                    actual, forecast, forecast, forecast, train, 0.9,
+                    cumsum_A=np.nancumsum(actual, axis=0),
+                )
+                for metric in ('made', 'dwd', 'wasserstein'):
+                    self.assertEqual(result.loc[metric, 0], 0)
+
+    @unittest.skipUnless(
+        np.finfo(np.longdouble).nmant > np.finfo(np.float64).nmant,
+        "longdouble has no extra precision on this platform",
+    )
+    def test_integer_differences_retain_extended_precision(self):
+        counts = np.full((3, 1), 2**53 + 1, dtype=np.int64)
+        values = np.full((3, 1), 2**53, dtype=np.longdouble)
+        train = np.arange(3).reshape(-1, 1)
+        for actual, forecast in ((counts, values), (values, counts)):
+            with self.subTest(dtype=actual.dtype):
+                result = full_metric_evaluation(
+                    actual, forecast, forecast, forecast, train, 0.9
+                )
+                self.assertEqual(result.loc['mae', 0], 1)
+                self.assertEqual(result.loc['rmse', 0], 1)
+                self.assertAlmostEqual(result.loc['spl', 0], 1)
+                self.assertEqual(result.loc['containment', 0], 0)
+
     def test_input_dtypes_are_preserved_for_custom_metrics(self):
         for dtype in (np.uint8, np.int64, np.float32, np.float64):
             with self.subTest(dtype=dtype):

@@ -13,11 +13,6 @@ import pandas as pd
 # from sklearn.metrics import r2_score
 
 
-def _as_float_if_integer(values):
-    """Keep floating dtypes and avoid overflow in sums, absolute values and differences."""
-    return values.astype(float) if values.dtype.kind in 'iu' else values
-
-
 def _metric_difference(left, right):
     """Subtract counts without integer wraparound or rounding away small differences."""
     if left.dtype.kind in 'iu' and right.dtype.kind in 'iu':
@@ -28,7 +23,10 @@ def _metric_difference(left, right):
                 if int(values.max()) > 2**53 or int(values.min()) < -(2**53):
                     return np.subtract(left, right, dtype=object).astype(float)
         return np.subtract(left, right, dtype=float)
-    return _as_float_if_integer(left) - _as_float_if_integer(right)
+    if left.dtype.kind in 'iu' or right.dtype.kind in 'iu':
+        dtype = np.result_type(left, right, np.float64)
+        return np.subtract(left, right, dtype=dtype)
+    return left - right
 
 
 def _metric_steps(values, last=None):
@@ -40,7 +38,7 @@ def _metric_steps(values, last=None):
         # Concatenating signed and unsigned counts first can promote them to float.
         return np.concatenate([_metric_difference(values[:1], last), steps])
     if last is not None:
-        values = np.concatenate([_as_float_if_integer(last), values])
+        values = np.concatenate([last, values])
     return np.diff(values, axis=0)
 
 
@@ -716,10 +714,6 @@ def full_metric_evaluation(
         tail_probability * low_diff,
         (1 - tail_probability) * -1 * low_diff,
     )
-    # Keep counts intact for differences, comparisons and custom metrics.
-    actual, forecast = A, F
-    A = _as_float_if_integer(A)
-    F = _as_float_if_integer(F)
 
     # calculate scaler once
     if scaler is None:
@@ -731,10 +725,24 @@ def full_metric_evaluation(
         last_of_array = array_last_val(df_train)
     else:
         last_of_array = np.asarray(last_of_array)
-    # Cached integer differences may already have wrapped in np.diff.
-    if diff_A is None or actual.dtype.kind in 'iu':
-        diff_A = _metric_steps(actual, last_of_array)
-    diff_F = _metric_steps(forecast, last_of_array)
+    # Use the same precision on both sides of temporal and cumulative metrics.
+    # Keep original integers for exact differences and preserve callback inputs.
+    actual, forecast = A, F
+    integer_actual = actual.dtype.kind in 'iu'
+    integer_forecast = forecast.dtype.kind in 'iu'
+    if integer_actual or integer_forecast or last_of_array.dtype.kind in 'iu':
+        dtype = np.result_type(actual, forecast, last_of_array, np.float64)
+        A = actual.astype(dtype, copy=False)
+        F = forecast.astype(dtype, copy=False)
+        # Caches computed before promotion can wrap or lose small changes.
+        if integer_actual or (diff_A is not None and np.asarray(diff_A).dtype != dtype):
+            diff_A = None
+        if cumsum_A is not None and np.asarray(cumsum_A).dtype != dtype:
+            cumsum_A = None
+
+    if diff_A is None:
+        diff_A = _metric_steps(actual if integer_actual else A, last_of_array)
+    diff_F = _metric_steps(forecast if integer_forecast else F, last_of_array)
 
     # test for NaN, this allows faster calculations if no nan
     nan_flag = np.isnan(np.min(full_errors))
@@ -743,17 +751,17 @@ def full_metric_evaluation(
     observed = ~np.isnan(A)
     observed_row_count = _observed_row_count(observed)
 
-    if actual.dtype.kind in 'iu':
+    if integer_actual:
         # Mixed int64/uint64 comparisons can round away a one-count miss.
         coverage = np.mean((upper_diff <= 0) & (low_diff >= 0), axis=0)
     else:
         coverage = containment(lower_forecast, upper_forecast, actual)
 
-    if actual.dtype.kind in 'iu' and forecast.dtype.kind in 'iu':
+    if integer_actual and integer_forecast:
         # Accumulate the differences before large prefixes lose precision.
         distance = np.mean(np.abs(np.cumsum(full_errors, axis=0)), axis=0)
     else:
-        if cumsum_A is None or np.asarray(cumsum_A).dtype.kind in 'iu':
+        if cumsum_A is None:
             cumsum_A = np.nancumsum(A, axis=0)
         distance = precomp_wasserstein(F, cumsum_A, observed=observed)
 
