@@ -47,10 +47,15 @@ class TestMetricIntegerInputs(unittest.TestCase):
             self.assertAlmostEqual(result.loc[metric, 0], 767)
 
     def test_large_integer_differences_are_taken_before_rounding(self):
-        for dtype, base in ((np.int64, 2**53), (np.uint64, 2**64 - 2)):
-            with self.subTest(dtype=dtype):
+        for dtype, forecast_dtype, base in (
+            (np.int64, np.int64, 2**53),
+            (np.uint64, np.uint64, 2**53),
+            (np.uint64, np.int64, 2**53),
+            (np.uint64, np.uint64, 2**64 - 2),
+        ):
+            with self.subTest(dtype=dtype, forecast_dtype=forecast_dtype, base=base):
                 actual = np.full((3, 1), base, dtype=dtype)
-                forecast = np.full((3, 1), base + 1, dtype=dtype)
+                forecast = np.full((3, 1), base + 1, dtype=forecast_dtype)
                 train = np.arange(3).reshape(-1, 1)
                 result = full_metric_evaluation(
                     actual, forecast, forecast, forecast, train, 0.9
@@ -59,6 +64,48 @@ class TestMetricIntegerInputs(unittest.TestCase):
                 self.assertEqual(result.loc['rmse', 0], 1)
                 self.assertEqual(result.loc['spl', 0], 1)
                 self.assertEqual(result.loc['containment', 0], 0)
+                self.assertEqual(result.loc['wasserstein', 0], 2)
+
+    def test_temporal_metrics_keep_one_count_changes(self):
+        base = 2**53
+        train = np.array([[base - 2], [base - 1], [base]], dtype=np.int64)
+        actual = np.full((3, 1), base + 1, dtype=np.int64)
+        forecast = np.full_like(actual, base)
+        result = full_metric_evaluation(
+            actual, forecast, forecast, forecast, train, 0.9
+        )
+
+        self.assertEqual(result.loc['oda', 0], 0)
+        self.assertAlmostEqual(result.loc['made', 0], 1 / 3)
+
+    def test_cached_integer_differences_do_not_wrap(self):
+        train = np.array([[1], [2], [3]], dtype=np.uint8)
+        counts = np.array([[2], [1], [0]], dtype=np.uint8)
+        last = train[-1:]
+        cached = np.diff(np.concatenate([last, counts]), axis=0)
+        inputs = (counts, counts, counts, counts, train, 0.9)
+        result = full_metric_evaluation(
+            *inputs, last_of_array=last, diff_A=cached, scaler=np.ones(1)
+        )
+
+        self.assertEqual(result.loc['made', 0], 0)
+        self.assertEqual(result.loc['contour', 0], 1)
+        pd.testing.assert_frame_equal(result, full_metric_evaluation(*inputs))
+
+    def test_large_count_steps_preserve_scale_and_smoothness(self):
+        for base in (2**53, 2**64 - 3):
+            with self.subTest(base=base):
+                train = np.array([[base], [base + 1], [base + 2]], dtype=np.uint64)
+                forecast = np.array([[base + 1], [base], [base + 1]], dtype=np.uint64)
+                actual = forecast + 1
+                result = full_metric_evaluation(
+                    actual, forecast, forecast, forecast, train, 0.9,
+                    cumsum_A=np.nancumsum(actual, axis=0),
+                )
+
+                self.assertEqual(result.loc['spl', 0], 1)
+                self.assertAlmostEqual(result.loc['smoothness', 0], np.log(2))
+                self.assertEqual(result.loc['wasserstein', 0], 2)
 
     def test_input_dtypes_are_preserved_for_custom_metrics(self):
         for dtype in (np.uint8, np.int64, np.float32, np.float64):
