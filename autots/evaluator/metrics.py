@@ -13,15 +13,21 @@ import pandas as pd
 # from sklearn.metrics import r2_score
 
 
+def _large_counts(values, limit):
+    return (
+        values.dtype.itemsize == 8
+        and values.size > 0
+        and (int(values.max()) > limit or int(values.min()) < -limit)
+    )
+
+
 def _metric_difference(left, right):
     """Subtract counts without integer wraparound or rounding away small differences."""
     if left.dtype.kind in 'iu' and right.dtype.kind in 'iu':
         # Adjacent large integers can round to the same float. Subtract those
         # with Python integers first, keeping normal counts on the numeric path.
-        for values in (left, right):
-            if values.dtype.itemsize == 8 and values.size:
-                if int(values.max()) > 2**53 or int(values.min()) < -(2**53):
-                    return np.subtract(left, right, dtype=object).astype(float)
+        if _large_counts(left, 2**53) or _large_counts(right, 2**53):
+            return np.subtract(left, right, dtype=object).astype(float)
         return np.subtract(left, right, dtype=float)
     if left.dtype.kind in 'iu' or right.dtype.kind in 'iu':
         dtype = np.result_type(left, right, np.float64)
@@ -32,10 +38,16 @@ def _metric_difference(left, right):
 def _metric_steps(values, last=None):
     """Time differences, optionally starting at the last training observation."""
     if values.dtype.kind in 'iu':
+        if last is not None and last.dtype.kind in 'iu':
+            # A difference of two steps can combine four counts. Leave room
+            # for both subtractions, including mixed signed/unsigned inputs.
+            limit = np.iinfo(np.int64).max // 4
+            large = _large_counts(values, limit) or _large_counts(last, limit)
+            series = np.concatenate([last, values], dtype=object if large else np.int64)
+            return np.diff(series, axis=0)
         steps = _metric_difference(values[1:], values[:-1])
         if last is None:
             return steps
-        # Concatenating signed and unsigned counts first can promote them to float.
         return np.concatenate([_metric_difference(values[:1], last), steps])
     if last is not None:
         values = np.concatenate([last, values])
@@ -482,6 +494,8 @@ def smoothness(arr):
 def _smoothness_from_steps(steps):
     if steps.shape[0] > 1:
         steps = np.diff(steps, axis=0)
+    if steps.dtype == object:
+        steps = steps.astype(float)
     return np.log1p(np.mean(np.abs(steps), axis=0).round(12))
 
 
@@ -744,6 +758,22 @@ def full_metric_evaluation(
         diff_A = _metric_steps(actual if integer_actual else A, last_of_array)
     diff_F = _metric_steps(forecast if integer_forecast else F, last_of_array)
 
+    smoothness_score = _smoothness_from_steps(diff_F)
+    if integer_actual and integer_forecast and last_of_array.dtype.kind in 'iu':
+        # Subtract steps before conversion. Independently rounding two large
+        # steps (or their cumulative magnitudes) can hide a one-count error.
+        made = np.mean(np.abs(diff_A - diff_F), axis=0, dtype=float) / scaler
+        delta = np.abs(diff_F) - np.abs(diff_A)
+        dwd = np.mean(np.abs(np.cumsum(delta, axis=0, dtype=float)), axis=0)
+        contour_score = np.mean((diff_A >= 0) == (diff_F > 0), axis=0)
+    else:
+        if integer_actual or integer_forecast:
+            diff_A = np.asarray(diff_A, dtype=dtype)
+            diff_F = np.asarray(diff_F, dtype=dtype)
+        made = _made(diff_A, diff_F, scaler=scaler)
+        dwd = unsorted_wasserstein(np.abs(diff_F), np.abs(diff_A))
+        contour_score = _precomp_contour(diff_A, diff_F)
+
     # test for NaN, this allows faster calculations if no nan
     nan_flag = np.isnan(np.min(full_errors))
     # print(f"NaN Flag value is {nan_flag}")
@@ -831,7 +861,7 @@ def full_metric_evaluation(
             'rmse': rmse(squared_errors),
             # directional error
             # 'made': mean_absolute_differential_error(lA, lF, 1, scaler=scaler),
-            'made': _made(diff_A, diff_F, scaler=scaler),
+            'made': made,
             # aggregate error
             'mage': mage,  # Gandalf approved
             'mate': mate,  # the British version, of course
@@ -851,7 +881,7 @@ def full_metric_evaluation(
             ),
             'containment': coverage,
             # 'contour': contour(lA, lF),
-            'contour': _precomp_contour(diff_A, diff_F),
+            'contour': contour_score,
             # maximum error point
             'maxe': np.max(full_mae_errors, axis=0, where=observed, initial=0),
             # origin directional accuracy
@@ -873,11 +903,9 @@ def full_metric_evaluation(
             'uwmse': np.sum((full_mae_errors * u_weights) ** 2, axis=0, where=observed)
             / observed_row_count
             / scaler,
-            'smoothness': _smoothness_from_steps(diff_F),
+            'smoothness': smoothness_score,
             'wasserstein': distance / scaler,
-            # diff_A is NaN where A or the prior A is NaN, unsorted_wasserstein masks those rows
-            "dwd": unsorted_wasserstein(np.abs(diff_F), np.abs(diff_A))
-            / scaler,  # differential wasserstein distance, pronounced "DUDE"
+            "dwd": dwd / scaler,  # differential wasserstein distance, pronounced "DUDE"
             "custom": score,
             # 90th percentile of error
             # here for NaN, assuming that NaN to zero only has minor effect on upper quantile

@@ -107,6 +107,20 @@ class TestMetricIntegerInputs(unittest.TestCase):
                 self.assertAlmostEqual(result.loc['smoothness', 0], np.log(2))
                 self.assertEqual(result.loc['wasserstein', 0], 2)
 
+    def test_second_differences_preserve_large_integer_steps(self):
+        train = np.array([[0], [1], [0]], dtype=np.int64)
+        for step, dtype in ((2**53, np.int64), (2**62, np.uint64)):
+            with self.subTest(step=step, dtype=dtype):
+                actual = np.array([[step], [2 * step]], dtype=dtype)
+                forecast = np.array([[step], [2 * step + 1]], dtype=dtype)
+                result = full_metric_evaluation(
+                    actual, forecast, forecast, forecast, train, 0.9
+                )
+
+                self.assertAlmostEqual(result.loc['smoothness', 0], np.log(2))
+                self.assertEqual(result.loc['made', 0], 0.5)
+                self.assertEqual(result.loc['dwd', 0], 0.5)
+
     def test_cached_float_steps_with_integer_training_data(self):
         train = np.array([[1], [2], [3]], dtype=np.uint8)
         values = np.full((3, 1), 2**30, dtype=np.float32)
