@@ -13,6 +13,24 @@ import pandas as pd
 # from sklearn.metrics import r2_score
 
 
+def _as_float_if_integer(values):
+    """Keep floating dtypes and avoid overflow in sums, absolute values and differences."""
+    return values.astype(float) if values.dtype.kind in 'iu' else values
+
+
+def _metric_difference(left, right):
+    """Subtract counts without integer wraparound or rounding away small differences."""
+    if left.dtype.kind in 'iu' and right.dtype.kind in 'iu':
+        # Adjacent large integers can round to the same float. Subtract those
+        # with Python integers first, keeping normal counts on the numeric path.
+        for values in (left, right):
+            if values.dtype.itemsize == 8 and values.size:
+                if values.max() > 2**53 or values.min() < -(2**53):
+                    return np.subtract(left, right, dtype=object).astype(float)
+        return np.subtract(left, right, dtype=float)
+    return _as_float_if_integer(left) - _as_float_if_integer(right)
+
+
 def _observed_row_count(observed):
     """Per-column count of rows where the actual is observed (not NaN).
 
@@ -663,25 +681,31 @@ def full_metric_evaluation(
     df_train = np.asarray(df_train)
 
     # reuse this in several metrics so precalculate
-    full_errors = F - A
+    full_errors = _metric_difference(F, A)
     full_mae_errors = np.abs(full_errors)
     squared_errors = full_errors**2
 
     # np.where(A >= F, quantile * (A - F), (1 - quantile) * (F - A))
     # prediction_interval is central: 0.8 scores upper as q0.9 and lower as q0.1
     tail_probability = (1 - prediction_interval) / 2
-    upper_diff = A - upper_forecast
+    upper_diff = _metric_difference(A, upper_forecast)
     upper_pl = np.where(
         A >= upper_forecast,
         (1 - tail_probability) * upper_diff,
         tail_probability * -1 * upper_diff,
     )
-    low_diff = A - lower_forecast
+    low_diff = _metric_difference(A, lower_forecast)
     lower_pl = np.where(
         A >= lower_forecast,
         tail_probability * low_diff,
         (1 - tail_probability) * -1 * low_diff,
     )
+    # Keep the original arrays for custom metrics and interval comparisons.
+    actual, forecast, train = A, F, df_train
+    A = _as_float_if_integer(A)
+    F = _as_float_if_integer(F)
+    df_train = _as_float_if_integer(df_train)
+
     # calculate scaler once
     if scaler is None:
         scaler = default_scaler(df_train)
@@ -749,15 +773,15 @@ def full_metric_evaluation(
     if custom_metric is not None:
         if _custom_metric_accepts_bounds(custom_metric):
             score = custom_metric(
-                A,
-                F,
-                df_train,
+                actual,
+                forecast,
+                train,
                 prediction_interval,
                 upper_forecast=upper_forecast,
                 lower_forecast=lower_forecast,
             )
         else:
-            score = custom_metric(A, F, df_train, prediction_interval)
+            score = custom_metric(actual, forecast, train, prediction_interval)
     else:
         # when no custom metric function is provided, just output zero
         score = np.zeros_like(mate)
@@ -789,7 +813,7 @@ def full_metric_evaluation(
                 upper_pl + lower_pl,
                 scaler=scaler,
             ),
-            'containment': containment(lower_forecast, upper_forecast, A),
+            'containment': containment(lower_forecast, upper_forecast, actual),
             # 'contour': contour(lA, lF),
             'contour': _precomp_contour(diff_A, diff_F),
             # maximum error point
