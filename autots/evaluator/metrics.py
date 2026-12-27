@@ -754,12 +754,16 @@ def full_metric_evaluation(
         if cumsum_A is not None and np.asarray(cumsum_A).dtype != dtype:
             cumsum_A = None
 
+    # Use the original counts only when both series are integral. Mixing
+    # exact and rounded training anchors can penalize a perfect forecast.
+    counts = integer_actual and integer_forecast
+    temporal_A, temporal_F = (actual, forecast) if counts else (A, F)
     if diff_A is None:
-        diff_A = _metric_steps(actual if integer_actual else A, last_of_array)
-    diff_F = _metric_steps(forecast if integer_forecast else F, last_of_array)
+        diff_A = _metric_steps(temporal_A, last_of_array)
+    diff_F = _metric_steps(temporal_F, last_of_array)
 
     smoothness_score = _smoothness_from_steps(diff_F)
-    if integer_actual and integer_forecast and last_of_array.dtype.kind in 'iu':
+    if counts and last_of_array.dtype.kind in 'iu':
         # Subtract steps before conversion. Independently rounding two large
         # steps (or their cumulative magnitudes) can hide a one-count error.
         made = np.mean(np.abs(diff_A - diff_F), axis=0, dtype=float) / scaler
@@ -767,9 +771,6 @@ def full_metric_evaluation(
         dwd = np.mean(np.abs(np.cumsum(delta, axis=0, dtype=float)), axis=0)
         contour_score = np.mean((diff_A >= 0) == (diff_F > 0), axis=0)
     else:
-        if integer_actual or integer_forecast:
-            diff_A = np.asarray(diff_A, dtype=dtype)
-            diff_F = np.asarray(diff_F, dtype=dtype)
         made = _made(diff_A, diff_F, scaler=scaler)
         dwd = unsorted_wasserstein(np.abs(diff_F), np.abs(diff_A))
         contour_score = _precomp_contour(diff_A, diff_F)
@@ -787,7 +788,7 @@ def full_metric_evaluation(
     else:
         coverage = containment(lower_forecast, upper_forecast, actual)
 
-    if integer_actual and integer_forecast:
+    if counts:
         # Accumulate the differences before large prefixes lose precision.
         distance = np.mean(np.abs(np.cumsum(full_errors, axis=0)), axis=0)
     else:
@@ -821,8 +822,8 @@ def full_metric_evaluation(
     matse_scale[matse_scale == 0] = 1
     matse = mate / matse_scale
 
-    direc_sign = np.sign(_metric_difference(forecast, last_of_array)) == np.sign(
-        _metric_difference(actual, last_of_array)
+    direc_sign = np.sign(_metric_difference(temporal_F, last_of_array)) == np.sign(
+        _metric_difference(temporal_A, last_of_array)
     )
     weights = np.geomspace(1, 10, full_mae_errors.shape[0])[:, np.newaxis]
     oda_result = np.sum(direc_sign, axis=0) / observed_row_count

@@ -133,6 +133,20 @@ class TestMetricIntegerInputs(unittest.TestCase):
         self.assertEqual(result.loc['dwd', 0], 0)
         pd.testing.assert_frame_equal(result, full_metric_evaluation(*inputs))
 
+    def test_mixed_inputs_share_the_same_training_anchor(self):
+        base = 2**53
+        train = np.array([[base - 1], [base], [base + 1]], dtype=np.int64)
+        counts = np.full((3, 1), base, dtype=np.uint64)
+        values = counts.astype(np.float64)
+        for actual, forecast in ((counts, values), (values, counts)):
+            with self.subTest(dtype=actual.dtype):
+                result = full_metric_evaluation(
+                    actual, forecast, forecast, forecast, train, 0.9
+                )
+                self.assertEqual(result.loc['made', 0], 0)
+                self.assertEqual(result.loc['dwd', 0], 0)
+                self.assertEqual(result.loc['oda', 0], 1)
+
     def test_mixed_counts_and_floats_use_consistent_precision(self):
         counts = np.array([[2**30], [1], [2**30]], dtype=np.uint32)
         values = counts.astype(np.float32)
