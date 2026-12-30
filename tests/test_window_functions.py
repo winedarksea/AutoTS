@@ -120,6 +120,23 @@ class TestWindowFunctions(unittest.TestCase):
         )
         self.assertLessEqual(X.shape[0], max_windows)
 
+    def test_normalize_zero_sum_windows(self):
+        """Zero-sum windows should stay unchanged at fit and prediction time."""
+        df = pd.DataFrame(
+            {'a': [1.0, -1.0, 2.0], 'b': [0.0, 0.0, 3.0]},
+            index=self.df_multivariate.index[:3],
+        )
+        for mode, expected in [
+            ('univariate', [[1.0, -1.0], [0.0, 0.0]]),
+            ('multivariate', [[1.0, 0.0, -1.0, 0.0]]),
+        ]:
+            with self.subTest(input_dim=mode):
+                options = dict(window_size=2, input_dim=mode, normalize_window=True)
+                train, _ = window_maker(df, **options)
+                predict = last_window(df.iloc[:2], **options)
+                np.testing.assert_array_equal(train, expected)
+                np.testing.assert_array_equal(predict, expected)
+
     def test_last_window_basic(self):
         """Test basic last_window functionality."""
         # Test univariate
