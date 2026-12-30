@@ -193,7 +193,7 @@ def window_maker(
             X = pd.concat([X, cX], axis=0)
             Y = pd.concat([Y, cY], axis=0)
         if normalize_window:
-            X = X.div(X.sum(axis=1), axis=0)
+            X = X.div(X.sum(axis=1).replace(0, 1), axis=0)
         X.columns = [str(x) for x in range(len(X.columns))]
 
     return X, Y
@@ -219,7 +219,7 @@ def last_window(
         cX = df.iloc[z : (z + window_size),]
         cX = pd.DataFrame(cX.stack().reset_index(drop=True)).transpose()
     if normalize_window:
-        cX = cX.div(cX.sum(axis=1), axis=0)
+        cX = cX.div(cX.sum(axis=1).replace(0, 1), axis=0)
 
     return cX
 
